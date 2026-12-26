@@ -45,6 +45,10 @@ option(YOSYS_ENABLE_UNIT_TESTS "Enable unit tests" ON)
 option(YOSYS_ENABLE_COVERAGE "Enable code coverage" OFF)
 option(YOSYS_ENABLE_PROFILING "Enable instruction profiling" OFF)
 option(YOSYS_ENABLE_FUNCTIONAL_TESTS "Enable running functional tests" OFF)
+option(YOSYS_ENABLE_INDEX_PROVENANCE "Index provenance for debugging. Worsens performance" OFF)
+if(YOSYS_ENABLE_TWINE_PROVENANCE)
+	set(YOSYS_ENABLE_INDEX_PROVENANCE ON)
+endif()
 
 set(YOSYS_PROGRAM_PREFIX "" CACHE STRING "Name prefix for programs, libraries, and data")
 set(YOSYS_COMPONENTS "everything" CACHE STRING "List of components to build (use pass names)")
@@ -98,17 +102,21 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 check_pie_supported() # opportunistically enable PIE
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-	set(CMAKE_CXX_FLAGS_DEBUG "-Og -ggdb")
-	set(CMAKE_CXX_FLAGS_RELEASE "-O3")
-	set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -ggdb")
-	set(CMAKE_CXX_FLAGS_MINSIZEREL "-Os")
-	set(CMAKE_CXX_FLAGS_SANITIZE "-O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls")
+	if (NOT CMAKE_PRESET)
+		set(CMAKE_CXX_FLAGS_DEBUG "-Og -ggdb")
+		set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+		set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -ggdb")
+		set(CMAKE_CXX_FLAGS_MINSIZEREL"-Os")
+		set(CMAKE_CXX_FLAGS_SANITIZE "-O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls")
+	endif()
 	if ("${SANITIZE}" MATCHES "memory")
-		set(CMAKE_CXX_FLAGS_SANITIZE "${CMAKE_CXX_FLAGS_SANITIZE} -fsanitize-memory-track-origins")
+		add_compile_options(
+			"$<$<AND:$<NOT:$<BOOL:$<TARGET_PROPERTY:YOSYS_IS_ABC>>>,$<CONFIG:Sanitize>>:-fsanitize-memory-track-origins>"
+		)
 	endif()
 	set(no_abc_options
 		"$<$<AND:$<NOT:$<BOOL:$<TARGET_PROPERTY:YOSYS_IS_ABC>>>,$<CONFIG:Sanitize>>:-fsanitize=${SANITIZE}>"
-		"$<$<NOT:$<BOOL:$<TARGET_PROPERTY:YOSYS_IS_ABC>>>:-Wall;-Wextra;-Werror=unused>"
+		"$<$<NOT:$<BOOL:$<TARGET_PROPERTY:YOSYS_IS_ABC>>>:-Wall;-Wextra;-Werror=unused-variable;-Werror=unused-parameter;-Werror=unused-function>"
 	)
 	add_compile_options("${no_abc_options}")
 	add_link_options("${no_abc_options}")
@@ -290,7 +298,7 @@ if (YOSYS_WITH_PYTHON)
 	find_package(PyosysEnv REQUIRED)
 	set_package_properties(PyosysEnv PROPERTIES
 		DESCRIPTION "Pyosys wrapper generator environment"
-		PURPOSE "Either 'uv' or 'pybind11>3,<4 cxxheaderparser'"
+		PURPOSE "Generating Python bindings"
 	)
 endif()
 
@@ -323,6 +331,7 @@ condition(YOSYS_ENABLE_SLANG NOT YOSYS_WITHOUT_SLANG)
 add_feature_info(have_glob YOSYS_ENABLE_GLOB "Glob expansion in filenames")
 add_feature_info(have_spawn YOSYS_ENABLE_SPAWN "Passes that invoke external tools")
 add_feature_info(have_threads YOSYS_ENABLE_THREADS "Multithreaded netlist operations")
+add_feature_info(index_provenance YOSYS_ENABLE_INDEX_PROVENANCE "Index provenance for debugging. Worsens performance")
 add_feature_info(have_plugins YOSYS_ENABLE_PLUGINS "Dynamically loadable binary plugins")
 add_feature_info(with_abc YOSYS_ENABLE_ABC "Production-quality logic synthesis flow")
 add_feature_info(with_zlib YOSYS_ENABLE_ZLIB "Transparent Gzip decompression and FST file format support")
@@ -407,6 +416,9 @@ endif()
 
 # ABC submodule.
 if (YOSYS_ENABLE_ABC AND NOT YOSYS_ABC_EXECUTABLE)
+	if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+		message(FATAL_ERROR "ABC is known to silently produce incorrect netlists on big-endian architectures.")
+	endif()
 	set(YOSYS_ABC_INSTALL NO)
 	if (YOSYS_ABC_EXECUTABLE STREQUAL "" AND (YOSYS_INSTALL_DRIVER OR YOSYS_INSTALL_LIBRARY))
 		set(YOSYS_ABC_INSTALL YES)
@@ -441,8 +453,6 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY)
 			install(FILES ${YOSYS_CMAKE_BINARY_DIR}/yosys.exe.a DESTINATION ${YOSYS_INSTALL_LIBDIR})
 		endif()
 	endif()
-
-	target_compile_options(yosys PRIVATE -fsanitize=undefined)
 endif()
 
 # Yosys components as a library.
@@ -469,6 +479,24 @@ endif()
 # Yosys data files (mainly headers and technological libraries).
 if (YOSYS_INSTALL_DRIVER OR YOSYS_INSTALL_LIBRARY)
 	yosys_install_component_data(${library_components} DESTINATION ${YOSYS_INSTALL_DATADIR})
+endif()
+
+# Build SN binary part of ABC
+if (YOSYS_ENABLE_ABC AND NOT YOSYS_ABC_EXECUTABLE AND NOT MSVC AND NOT YOSYS_WITHOUT_SLANG)
+	block()
+		set(ABC_SOURCE_DIR "${YOSYS_CMAKE_SOURCE_DIR}/abc")
+		add_subdirectory(abc/tools/sn EXCLUDE_FROM_ALL)
+
+		set_target_properties(sn_slang_lib PROPERTIES YOSYS_IS_ABC ON)
+		set_target_properties(sn PROPERTIES YOSYS_IS_ABC ON)
+		if(SANITIZE)
+			target_link_options(sn PRIVATE -fsanitize=${SANITIZE})
+		endif()
+
+		set_target_properties(sn PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${YOSYS_CMAKE_BINARY_DIR}")
+		install(TARGETS sn DESTINATION ${CMAKE_INSTALL_BINDIR})
+		add_dependencies(yosys-abc sn)
+	endblock()
 endif()
 
 # Python binary extension (for using Yosys as a Python library).
@@ -499,6 +527,11 @@ if (YOSYS_ENABLE_PYTHON)
 		if (YOSYS_ENABLE_ABC AND YOSYS_ABC_EXECUTABLE STREQUAL "")
 			# If ABC is vendored it needs to be installed as a part of pyosys.
 			install(TARGETS yosys-abc
+				DESTINATION ${pyosys_install_dir}
+			)
+		endif()
+		if (NOT MSVC AND NOT YOSYS_WITHOUT_SLANG)
+			install(TARGETS sn
 				DESTINATION ${pyosys_install_dir}
 			)
 		endif()
@@ -534,6 +567,14 @@ set(makefile_depends
 )
 
 if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
+	set(jobserver_warning)
+	if (NOT CMAKE_GENERATOR MATCHES "^(Unix|MinGW|MSYS) Makefiles$")
+		set(jobserver_warning
+			COMMAND ${CMAKE_COMMAND} -DGENERATOR=${CMAKE_GENERATOR}
+				-P ${YOSYS_CMAKE_SOURCE_DIR}/cmake/WarnNoJobserver.cmake
+		)
+	endif()
+
 	# Tests.
 	add_subdirectory(tests/unit)
 
@@ -544,6 +585,7 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 	)
 
 	add_custom_target(test-vanilla
+		${jobserver_warning}
 		COMMAND make vanilla-test ${makefile_vars}
 			ENABLE_FUNCTIONAL_TESTS=$<IF:$<BOOL:${YOSYS_ENABLE_FUNCTIONAL_TESTS}>,1,0>
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/tests
@@ -553,6 +595,7 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 	)
 
 	add_custom_target(test-functional
+		${jobserver_warning}
 		COMMAND make functional ${makefile_vars}
 			ENABLE_FUNCTIONAL_TESTS=$<IF:$<BOOL:${YOSYS_ENABLE_FUNCTIONAL_TESTS}>,1,0>
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/tests
@@ -567,9 +610,11 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 
 	# Docs.
 	add_custom_target(docs-prepare
+		${jobserver_warning}
 		COMMAND make gen ${makefile_vars}
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 		DEPENDS ${makefile_depends}
+		USES_TERMINAL
 		JOB_SERVER_AWARE TRUE
 	)
 	foreach (format html latexpdf)
@@ -577,12 +622,15 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 			COMMAND make ${format}
 			WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 			DEPENDS docs-prepare
+			USES_TERMINAL
 		)
 	endforeach()
 	add_custom_target(test-docs
+		${jobserver_warning}
 		COMMAND make test ${makefile_vars}
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 		DEPENDS ${makefile_depends}
+		USES_TERMINAL
 		JOB_SERVER_AWARE TRUE
 	)
 endif()

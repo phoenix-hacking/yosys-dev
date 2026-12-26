@@ -80,7 +80,7 @@ struct MemoryShareWorker
 		if (GetSize(mem.rd_ports) <= 1)
 			return false;
 
-		log("Consolidating read ports of memory %s.%s by address:\n", module, mem.memid.unescape());
+		log("Consolidating read ports of memory %s.%s by address:\n", module, PooledName(module, mem.memid).unescape());
 
 		bool changed = false;
 		int abits = 0;
@@ -197,7 +197,7 @@ struct MemoryShareWorker
 		if (GetSize(mem.wr_ports) <= 1)
 			return false;
 
-		log("Consolidating write ports of memory %s.%s by address:\n", module, mem.memid.unescape());
+		log("Consolidating write ports of memory %s.%s by address:\n", module, PooledName(module, mem.memid).unescape());
 
 		bool changed = false;
 		int abits = 0;
@@ -316,7 +316,7 @@ struct MemoryShareWorker
 		if (eligible_ports.size() <= 1)
 			return;
 
-		log("Consolidating write ports of memory %s.%s using sat-based resource sharing:\n", module, mem.memid.unescape());
+		log("Consolidating write ports of memory %s.%s using sat-based resource sharing:\n", module, PooledName(module, mem.memid).unescape());
 
 		// Group eligible ports by clock domain and width.
 
@@ -469,7 +469,7 @@ struct MemoryShareWorker
 	// Setup and run
 	// -------------
 
-	MemoryShareWorker(RTLIL::Design *design, bool flag_widen, bool flag_sat) : design(design), modwalker(design), flag_widen(flag_widen), flag_sat(flag_sat) {}
+	MemoryShareWorker(RTLIL::Design *design, bool flag_widen, bool flag_sat) : design(design), flag_widen(flag_widen), flag_sat(flag_sat) {}
 
 	void operator()(RTLIL::Module* module)
 	{

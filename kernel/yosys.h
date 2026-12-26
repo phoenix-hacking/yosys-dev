@@ -61,15 +61,18 @@ void yosys_shutdown();
 Tcl_Interp *yosys_get_tcl_interp();
 #endif
 
-extern RTLIL::Design *yosys_design;
+extern std::shared_ptr<RTLIL::Design> yosys_design;
 
 RTLIL::Design *yosys_get_design();
 std::string proc_self_dirname();
 std::string proc_share_dirname();
 std::string proc_program_prefix();
-const char *create_prompt(RTLIL::Design *design, int recursion_counter);
+const char *create_prompt(RTLIL::Design *design, int recursion_counter, bool newline = true);
 std::vector<std::string> glob_filename(const std::string &filename_pattern);
 void rewrite_filename(std::string &filename);
+
+// Command line value, "..." is a string, else a constant like 42 or 8'hff
+RTLIL::Const parse_const_arg(const std::string &arg);
 
 void run_pass(std::string command, RTLIL::Design *design = nullptr);
 bool run_frontend(std::string filename, std::string command, RTLIL::Design *design = nullptr, std::string *from_to_label = nullptr);
@@ -86,8 +89,8 @@ extern const char *yosys_build_datetime_str;
 const char* yosys_maybe_version();
 
 // from passes/cmds/design.cc
-extern std::map<std::string, RTLIL::Design*> saved_designs;
-extern std::vector<RTLIL::Design*> pushed_designs;
+extern std::map<std::string, std::shared_ptr<RTLIL::Design>> saved_designs;
+extern std::vector<std::shared_ptr<RTLIL::Design>> pushed_designs;
 
 // from passes/cmds/pluginc.cc
 extern std::map<std::string, void*> loaded_plugins;

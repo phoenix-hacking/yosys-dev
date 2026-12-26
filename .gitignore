@@ -61,9 +61,12 @@
 /kernel/python_wrappers.cc
 /ffi
 /bison
+/flex
+/ccache
 /venv
 /*.whl
 /*.egg-info
+/wheelhouse
 
 # yosysjs dependency
 /viz.js

@@ -312,10 +312,10 @@ struct BufnormPass : public Pass {
 				if (public_mode && wire->name.isPublic())
 					return true;
 
-				if (!nokeep_mode && wire->get_bool_attribute(ID::keep))
+				if (!nokeep_mode && wire->attributes.get_bool(ID::keep))
 					return true;
 
-				if (!nochain_mode && wire->get_bool_attribute(ID::chain))
+				if (!nochain_mode && wire->attributes.get_bool(ID::chain))
 					return true;
 
 				return false;
@@ -339,8 +339,8 @@ struct BufnormPass : public Pass {
 
 					// Then wires with 'keep' attribute
 					if (!nokeep_mode) {
-						bool keep_a = a->get_bool_attribute(ID::keep);
-						bool keep_b = b->get_bool_attribute(ID::keep);
+						bool keep_a = a->attributes.get_bool(ID::keep);
+						bool keep_b = b->attributes.get_bool(ID::keep);
 						if (keep_a != keep_b) return keep_a;
 					}
 
@@ -392,7 +392,7 @@ struct BufnormPass : public Pass {
 
 					if (w->name.isPublic())
 						log("  directly driven by cell %s port %s: %s\n",
-								cell, conn.first.unescape(), w);
+								cell, PooledName(cell->module, conn.first).unescape(), w);
 
 					for (auto bit : SigSpec(w))
 						mapped_bits[sigmap(bit)] = bit;
@@ -502,7 +502,7 @@ struct BufnormPass : public Pass {
 
 					if (conn.second != newsig) {
 						log("  fixing input signal on cell %s port %s: %s\n",
-								cell, conn.first.unescape(), log_signal(newsig));
+								cell, PooledName(cell->module, conn.first).unescape(), log_signal(newsig));
 						cell->setPort(conn.first, newsig);
 						count_updated_cellports++;
 					}

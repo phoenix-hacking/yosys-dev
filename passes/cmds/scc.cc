@@ -22,6 +22,7 @@
 // http://en.wikipedia.org/wiki/Tarjan's_strongly_connected_components_algorithm
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/celltypes.h"
 #include "kernel/sigtools.h"
 #include "kernel/log_help.h"
@@ -81,18 +82,18 @@ struct SccWorker
 			}
 			else
 			{
-				log("Found an SCC:");
+				std::string message = "Found an SCC:";
 				pool<RTLIL::Cell*> scc;
 				while (cellsOnStack.count(cell) > 0) {
 					RTLIL::Cell *c = cellStack.back();
 					cellStack.pop_back();
 					cellsOnStack.erase(c);
-					log(" %s", c);
+					message += stringf(" %s", c);
 					cell2scc[c] = sccList.size();
 					scc.insert(c);
 				}
 				sccList.push_back(scc);
-				log("\n");
+				log("%s\n", message);
 			}
 		}
 	}
@@ -199,13 +200,13 @@ struct SccWorker
 			sigToNextCells.find(cellToNextSig[cell], cellToNextCell[cell]);
 
 			if (!nofeedbackMode && cellToNextCell[cell].count(cell)) {
-				log("Found an SCC:");
+				std::string message = "Found an SCC:";
 				pool<RTLIL::Cell*> scc;
-				log(" %s", cell);
+				message += stringf(" %s", cell);
 				cell2scc[cell] = sccList.size();
 				scc.insert(cell);
 				sccList.push_back(scc);
-				log("\n");
+				log("%s\n", message);
 			}
 		}
 
@@ -356,7 +357,7 @@ struct SccPass : public Pass {
 				{
 					for (auto attr : setAttr)
 					{
-						IdString attr_name(RTLIL::escape_id(attr.first));
+						IdString attr_name = design->twines().add(RTLIL::escape_id(attr.first));
 						string attr_valstr = attr.second;
 						string index = stringf("%d", scc_counter);
 
@@ -366,7 +367,7 @@ struct SccPass : public Pass {
 						Const attr_value(attr_valstr);
 
 						for (auto cell : cells)
-							cell->attributes[attr_name] = attr_value;
+							import_attribute(cell, attr_name, attr_value);
 					}
 
 					scc_counter++;

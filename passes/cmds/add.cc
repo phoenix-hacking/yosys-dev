@@ -32,16 +32,29 @@ static bool is_formal_celltype(const std::string &celltype)
 
 static void add_formal(RTLIL::Module *module, const std::string &celltype, const std::string &name, const std::string &enable_name)
 {
-	std::string escaped_name = RTLIL::escape_id(name);
-	std::string escaped_enable_name = (enable_name != "") ? RTLIL::escape_id(enable_name) : "";
-	RTLIL::Wire *wire = module->wire(escaped_name);
 	log_assert(is_formal_celltype(celltype));
 
+	auto parse_signal_net_name = [](const std::string & name){
+		bool negated = name.size() > 0 && name[0] == '~';
+		return std::make_pair(negated ? name.substr(1) : name, negated);
+	};
+	auto [net_name, flag_negate] = parse_signal_net_name(name);
+	auto [net_enable_name, flag_enable_negate] = parse_signal_net_name(enable_name);
+	std::string escaped_name = RTLIL::escape_id(net_name);
+	std::string escaped_enable_name = (net_enable_name != "") ? RTLIL::escape_id(net_enable_name) : "";
+	RTLIL::Wire *wire = module->wire(escaped_name);
+
 	if (wire == nullptr) {
-		log_error("Could not find wire with name \"%s\".\n", name);
+		log_error("Could not find wire with name \"%s\"%s.\n",
+			net_name, flag_negate ? " for negating" : "");
 	}
 	else {
 		RTLIL::Cell *formal_cell = module->addCell(NEW_ID, "$" + celltype);
+		if (flag_negate){
+			RTLIL::Wire * not_wire = module->addWire(NEW_ID, wire->width);
+			module->addNot(NEW_ID, RTLIL::SigSpec(wire), RTLIL::SigSpec(not_wire));
+			wire = not_wire;
+		}
 		formal_cell->setPort(ID::A, wire);
 		if(enable_name == "") {
 			formal_cell->setPort(ID::EN, State::S1);
@@ -50,8 +63,12 @@ static void add_formal(RTLIL::Module *module, const std::string &celltype, const
 		else {
 			RTLIL::Wire *enable_wire = module->wire(escaped_enable_name);
 			if(enable_wire == nullptr)
-				log_error("Could not find enable wire with name \"%s\".\n", enable_name);
-
+				log_error("Could not find enable wire with name \"%s\".\n", escaped_enable_name);
+			if (flag_enable_negate){
+				RTLIL::Wire * not_wire = module->addWire(NEW_ID, enable_wire->width);
+				module->addNot(NEW_ID, RTLIL::SigSpec(enable_wire), RTLIL::SigSpec(not_wire));
+				enable_wire = not_wire;
+			}
 			formal_cell->setPort(ID::EN, enable_wire);
 			log("Added $%s cell for wire \"%s.%s\" enabled by wire \"%s.%s\".\n", celltype, module->name.str(), name, module->name.str(), enable_name);
 		}
@@ -62,10 +79,11 @@ static void add_wire(RTLIL::Design *design, RTLIL::Module *module, std::string n
 {
 	RTLIL::Wire *wire = nullptr;
 	name = RTLIL::escape_id(name);
+	IdString name_ref = design->twines().find(name);
 
-	if (module->count_id(name) != 0)
+	if (module->count_id(name_ref) != 0)
 	{
-		wire = module->wire(name);
+		wire = module->wire(name_ref);
 
 		if (wire != nullptr && wire->width != width)
 			wire = nullptr;
@@ -97,6 +115,8 @@ static void add_wire(RTLIL::Design *design, RTLIL::Module *module, std::string n
 	if (!flag_global)
 		return;
 
+	IdString port_id = design->twines().add(name);
+
 	for (auto cell : module->cells())
 	{
 		RTLIL::Module *mod = design->module(cell->type);
@@ -106,10 +126,10 @@ static void add_wire(RTLIL::Design *design, RTLIL::Module *module, std::string n
 			continue;
 		if (mod->get_blackbox_attribute())
 			continue;
-		if (cell->hasPort(name))
+		if (cell->hasPort(port_id))
 			continue;
 
-		cell->setPort(name, wire);
+		cell->setPort(port_id, wire);
 		log("Added connection %s to cell %s.%s (%s).\n", name, module->name, cell->name, cell->type);
 	}
 }
@@ -139,10 +159,11 @@ struct AddPass : public Pass {
 		log("selected modules.\n");
 		log("\n");
 		log("\n");
-		log("    add {-assert|-assume|-live|-fair|-cover} <name1> [-if <name2>]\n");
+		log("    add {-assert|-assume|-live|-fair|-cover} [~]<name1> [-if [~]<name2>]\n");
 		log("\n");
 		log("Add an $assert, $assume, etc. cell connected to a wire named name1, with its\n");
 		log("enable signal optionally connected to a wire named name2 (default: 1'b1).\n");
+		log("Signals name1 and name2 are negated when prefixed with ~.\n");
 		log("\n");
 		log("\n");
 		log("    add -mod <name[s]>\n");
@@ -212,7 +233,7 @@ struct AddPass : public Pass {
 			log_assert(module != nullptr);
 			if (!design->selected_whole_module(module->name))
 				continue;
-			if (module->get_bool_attribute(ID::blackbox))
+			if (module->attributes.get_bool(ID::blackbox))
 				continue;
 
 			selected_anything = true;

@@ -18,6 +18,7 @@
  */
 
 #include "kernel/rtlil.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/register.h"
 #include "kernel/sigtools.h"
 #include "kernel/utils.h"
@@ -200,7 +201,7 @@ bool is_extending_cell(RTLIL::IdString type)
 bool is_inlinable_cell(RTLIL::IdString type)
 {
 	return is_unary_cell(type) || is_binary_cell(type) || type.in(
-		ID($mux), ID($concat), ID($slice), ID($pmux), ID($bmux), ID($demux), ID($bwmux));
+		ID($mux), ID($concat), ID($slice), ID($pmux), ID($bmux), ID($demux), ID($bwmux), ID($barrier));
 }
 
 bool is_ff_cell(RTLIL::IdString type)
@@ -212,7 +213,7 @@ bool is_ff_cell(RTLIL::IdString type)
 		ID($dlatch), ID($adlatch), ID($dlatchsr), ID($sr));
 }
 
-bool is_internal_cell(RTLIL::IdString type)
+bool is_internal_cell(PooledName type)
 {
 	return !type.isPublic() && !type.begins_with("$paramod");
 }
@@ -226,7 +227,7 @@ bool is_cxxrtl_blackbox_cell(const RTLIL::Cell *cell)
 {
 	RTLIL::Module *cell_module = cell->module->design->module(cell->type);
 	log_assert(cell_module != nullptr);
-	return cell_module->get_bool_attribute(ID(cxxrtl_blackbox));
+	return cell_module->attributes.get_bool(ID(cxxrtl_blackbox));
 }
 
 bool is_memwr_process(const RTLIL::Process *process)
@@ -247,8 +248,8 @@ CxxrtlPortType cxxrtl_port_type(RTLIL::Module *module, RTLIL::IdString port)
 {
 	RTLIL::Wire *output_wire = module->wire(port);
 	log_assert(output_wire != nullptr);
-	bool is_comb = output_wire->get_bool_attribute(ID(cxxrtl_comb));
-	bool is_sync = output_wire->get_bool_attribute(ID(cxxrtl_sync));
+	bool is_comb = output_wire->attributes.get_bool(ID(cxxrtl_comb));
+	bool is_sync = output_wire->attributes.get_bool(ID(cxxrtl_sync));
 	if (is_comb && is_sync)
 		log_cmd_error("Port `%s.%s' is marked as both `cxxrtl_comb` and `cxxrtl_sync`.\n",
 		              module, log_signal(output_wire));
@@ -262,7 +263,7 @@ CxxrtlPortType cxxrtl_port_type(RTLIL::Module *module, RTLIL::IdString port)
 CxxrtlPortType cxxrtl_port_type(const RTLIL::Cell *cell, RTLIL::IdString port)
 {
 	RTLIL::Module *cell_module = cell->module->design->module(cell->type);
-	if (cell_module == nullptr || !cell_module->get_bool_attribute(ID(cxxrtl_blackbox)))
+	if (cell_module == nullptr || !cell_module->attributes.get_bool(ID(cxxrtl_blackbox)))
 		return CxxrtlPortType::UNKNOWN;
 	return cxxrtl_port_type(cell_module, port);
 }
@@ -494,8 +495,8 @@ struct FlowGraph {
 	void add_case_rule_defs_uses(Node *node, const RTLIL::CaseRule *case_)
 	{
 		for (auto &action : case_->actions) {
-			add_defs(node, action.first, /*is_ff=*/false, /*inlinable=*/false);
-			add_uses(node, action.second);
+			add_defs(node, action.lhs, /*is_ff=*/false, /*inlinable=*/false);
+			add_uses(node, action.rhs);
 		}
 		for (auto sub_switch : case_->switches) {
 			add_uses(node, sub_switch->signal);
@@ -512,10 +513,10 @@ struct FlowGraph {
 		for (auto sync : process->syncs) {
 			for (auto &action : sync->actions) {
 				if (sync->type == RTLIL::STp || sync->type == RTLIL::STn || sync->type == RTLIL::STe)
-					add_defs(node, action.first, /*is_ff=*/true,  /*inlinable=*/false);
+					add_defs(node, action.lhs, /*is_ff=*/true,  /*inlinable=*/false);
 				else
-					add_defs(node, action.first, /*is_ff=*/false, /*inlinable=*/false);
-				add_uses(node, action.second);
+					add_defs(node, action.lhs, /*is_ff=*/false, /*inlinable=*/false);
+				add_uses(node, action.rhs);
 			}
 			for (auto &memwr : sync->mem_write_actions) {
 				add_uses(node, memwr.address);
@@ -640,8 +641,8 @@ std::string escape_cxx_string(const std::string &input)
 template<class T>
 std::string get_hdl_name(T *object)
 {
-	if (object->has_attribute(ID::hdlname))
-		return object->get_string_attribute(ID::hdlname);
+	if (object->attributes.has(ID::hdlname))
+		return object->attributes.get_string(ID::hdlname);
 	else
 		return object->name.str().substr(1);
 }
@@ -728,6 +729,8 @@ struct CxxrtlWorker {
 	std::string indent;
 	int temporary = 0;
 
+	const RTLIL::Design *design = nullptr;
+
 	dict<const RTLIL::Module*, SigMap> sigmaps;
 	dict<const RTLIL::Module*, std::vector<Mem>> mod_memories;
 	pool<std::pair<const RTLIL::Module*, RTLIL::IdString>> writable_memories;
@@ -756,7 +759,7 @@ struct CxxrtlWorker {
 	//  1b. Generated identifiers for internal names (beginning with `$`) start with `i_`.
 	//  2. An underscore is escaped with another underscore, i.e. `__`.
 	//  3. Any other non-alnum character is escaped with underscores around its lowercase hex code, e.g. `@` as `_40_`.
-	std::string mangle_name(RTLIL::IdString name)
+	std::string mangle_name(PooledName name)
 	{
 		std::string mangled;
 		bool first = true;
@@ -786,7 +789,7 @@ struct CxxrtlWorker {
 		return mangled;
 	}
 
-	std::string mangle_module_name(RTLIL::IdString name, bool is_blackbox = false)
+	std::string mangle_module_name(PooledName name, bool is_blackbox = false)
 	{
 		// Class namespace.
 		if (is_blackbox)
@@ -794,19 +797,19 @@ struct CxxrtlWorker {
 		return mangle_name(name);
 	}
 
-	std::string mangle_memory_name(RTLIL::IdString name)
+	std::string mangle_memory_name(PooledName name)
 	{
 		// Class member namespace.
 		return "memory_" + mangle_name(name);
 	}
 
-	std::string mangle_cell_name(RTLIL::IdString name)
+	std::string mangle_cell_name(PooledName name)
 	{
 		// Class member namespace.
 		return "cell_" + mangle_name(name);
 	}
 
-	std::string mangle_wire_name(RTLIL::IdString name)
+	std::string mangle_wire_name(PooledName name)
 	{
 		// Class member namespace.
 		return mangle_name(name);
@@ -814,7 +817,7 @@ struct CxxrtlWorker {
 
 	std::string mangle(const RTLIL::Module *module)
 	{
-		return mangle_module_name(module->name, /*is_blackbox=*/module->get_bool_attribute(ID(cxxrtl_blackbox)));
+		return mangle_module_name(module->name, /*is_blackbox=*/module->attributes.get_bool(ID(cxxrtl_blackbox)));
 	}
 
 	std::string mangle(const Mem *mem)
@@ -847,13 +850,13 @@ struct CxxrtlWorker {
 
 	std::vector<std::string> template_param_names(const RTLIL::Module *module)
 	{
-		if (!module->has_attribute(ID(cxxrtl_template)))
+		if (!module->attributes.has(ID(cxxrtl_template)))
 			return {};
 
 		if (!(module->attributes.at(ID(cxxrtl_template)).flags & RTLIL::CONST_FLAG_STRING))
 			log_cmd_error("Attribute `cxxrtl_template' of module `%s' is not a string.\n", module);
 
-		std::vector<std::string> param_names = split_by(module->get_string_attribute(ID(cxxrtl_template)), " \t");
+		std::vector<std::string> param_names = split_by(module->attributes.get_string(ID(cxxrtl_template)), " \t");
 		for (const auto &param_name : param_names) {
 			// Various lowercase prefixes (p_, i_, cell_, ...) are used for member variables, so require
 			// parameters to start with an uppercase letter to avoid name conflicts. (This is the convention
@@ -861,7 +864,7 @@ struct CxxrtlWorker {
 			if (!isupper(param_name[0]))
 				log_cmd_error("Attribute `cxxrtl_template' of module `%s' includes a parameter `%s', "
 				              "which does not start with an uppercase letter.\n",
-				              module, param_name.c_str());
+				              module, param_name);
 		}
 		return param_names;
 	}
@@ -890,7 +893,7 @@ struct CxxrtlWorker {
 	{
 		RTLIL::Module *cell_module = cell->module->design->module(cell->type);
 		log_assert(cell_module != nullptr);
-		if (!cell_module->get_bool_attribute(ID(cxxrtl_blackbox)))
+		if (!cell_module->attributes.get_bool(ID(cxxrtl_blackbox)))
 			return "";
 
 		std::vector<std::string> param_names = template_param_names(cell_module);
@@ -904,15 +907,15 @@ struct CxxrtlWorker {
 				params += ", ";
 			first = false;
 			params += "/*" + param_name + "=*/";
-			RTLIL::IdString id_param_name = '\\' + param_name;
+			IdString id_param_name = cell->twines().find('\\' + param_name);
 			if (!cell->hasParam(id_param_name))
 				log_cmd_error("Cell `%s.%s' does not have a parameter `%s', which is required by the templated module `%s'.\n",
-				              cell->module, cell, param_name.c_str(), cell_module);
+				              cell->module, cell, param_name, cell_module);
 			RTLIL::Const param_value = cell->getParam(id_param_name);
 			if (((param_value.flags & ~RTLIL::CONST_FLAG_SIGNED) != 0) || param_value.as_int() < 0)
 				log_cmd_error("Parameter `%s' of cell `%s.%s', which is required by the templated module `%s', "
 				              "is not a positive integer.\n",
-				              param_name.c_str(), cell->module, cell, cell_module);
+				              param_name, cell->module, cell, cell_module);
 			params += std::to_string(cell->getParam(id_param_name).as_int());
 		}
 		params += ">";
@@ -924,14 +927,14 @@ struct CxxrtlWorker {
 		return stringf("tmp_%d", temporary++);
 	}
 
-	void dump_attrs(const RTLIL::AttrObject *object)
+	void dump_attrs(AttrSource source)
 	{
-		for (auto attr : object->attributes) {
-			f << indent << "// " << attr.first.str() << ": ";
-			if (attr.second.flags & RTLIL::CONST_FLAG_STRING) {
-				f << attr.second.decode_string();
+		for (auto &[name, value] : export_attributes(source)) {
+			f << indent << "// " << design->twines().str(name) << ": ";
+			if (value.flags & RTLIL::CONST_FLAG_STRING) {
+				f << value.decode_string();
 			} else {
-				f << attr.second.as_int(/*is_signed=*/attr.second.flags & RTLIL::CONST_FLAG_SIGNED);
+				f << value.as_int(/*is_signed=*/value.flags & RTLIL::CONST_FLAG_SIGNED);
 			}
 			f << "\n";
 		}
@@ -1127,7 +1130,7 @@ struct CxxrtlWorker {
 				if (is_cxxrtl_sync_port(cell, conn.first) && !conn.second.empty()) {
 					f << indent;
 					dump_sigspec_lhs(conn.second, for_debug);
-					f << " = " << mangle(cell) << access << mangle_wire_name(conn.first) << ".curr;\n";
+					f << " = " << mangle(cell) << access << mangle_wire_name({design, conn.first}) << ".curr;\n";
 				}
 	}
 
@@ -1214,6 +1217,9 @@ struct CxxrtlWorker {
 			f << ",";
 			f << cell->getParam(ID::OFFSET).as_int();
 			f << ">().val()";
+		// Barriers
+		} else if (cell->type == ID($barrier)) {
+			dump_sigspec_rhs(cell->getPort(ID::A), for_debug);
 		} else {
 			log_assert(false);
 		}
@@ -1258,7 +1264,7 @@ struct CxxrtlWorker {
 			f << indent << "if (performer) {\n";
 			inc_indent();
 				f << indent << "static const metadata_map attributes = ";
-				dump_metadata_map(cell->attributes);
+				dump_metadata_map(export_attributes(cell).to_dict());
 				f << ";\n";
 				f << indent << "performer->on_print(formatter, attributes);\n";
 			dec_indent();
@@ -1315,7 +1321,7 @@ struct CxxrtlWorker {
 			f << indent << "if (performer) {\n";
 			inc_indent();
 				f << indent << "static const metadata_map attributes = ";
-				dump_metadata_map(cell->attributes);
+				dump_metadata_map(export_attributes(cell).to_dict());
 				f << ";\n";
 				if (cell->type == ID($print)) {
 					f << indent << "performer->on_print(formatter, attributes);\n";
@@ -1532,7 +1538,7 @@ struct CxxrtlWorker {
 					RTLIL::Module *cell_module = cell->module->design->module(cell->type);
 					log_assert(cell_module != nullptr && cell_module->wire(conn.first));
 					RTLIL::Wire *cell_module_wire = cell_module->wire(conn.first);
-					f << indent << mangle(cell) << access << mangle_wire_name(conn.first);
+					f << indent << mangle(cell) << access << mangle_wire_name({design, conn.first});
 					if (!is_cxxrtl_blackbox_cell(cell) && wire_types[cell_module_wire].is_buffered()) {
 						buffered_inputs = true;
 						f << ".next";
@@ -1564,7 +1570,7 @@ struct CxxrtlWorker {
 							continue; // fully sync ports are handled in CELL_SYNC nodes
 						f << indent;
 						dump_sigspec_lhs(conn.second);
-						f << " = " << mangle(cell) << access << mangle_wire_name(conn.first);
+						f << " = " << mangle(cell) << access << mangle_wire_name({design, conn.first});
 						// Similarly to how there is no purpose to buffering cell inputs, there is also no purpose to buffering
 						// combinatorial cell outputs in case the cell converges within one cycle. (To convince yourself that
 						// this optimization is valid, consider that, since the cell converged within one cycle, it would not
@@ -1609,12 +1615,12 @@ struct CxxrtlWorker {
 				collect_sigspec_rhs(port.second, for_debug, cells);
 	}
 
-	void dump_assign(const RTLIL::SigSig &sigsig, bool for_debug = false)
+	void dump_assign(const RTLIL::SyncAction &action, bool for_debug = false)
 	{
 		f << indent;
-		dump_sigspec_lhs(sigsig.first, for_debug);
+		dump_sigspec_lhs(action.lhs, for_debug);
 		f << " = ";
-		dump_sigspec_rhs(sigsig.second, for_debug);
+		dump_sigspec_rhs(action.rhs, for_debug);
 		f << ";\n";
 	}
 
@@ -1700,7 +1706,7 @@ struct CxxrtlWorker {
 		dump_attrs(proc);
 		f << indent << "// process " << proc->name.str() << " case\n";
 		// The case attributes (for root case) are always empty.
-		log_assert(proc->root_case.attributes.empty());
+		log_assert(!proc->root_case.attributes.has_any());
 		dump_case_rule(&proc->root_case, for_debug);
 	}
 
@@ -1828,7 +1834,7 @@ struct CxxrtlWorker {
 	void dump_mem_rdport(const Mem *mem, int portidx, bool for_debug = false)
 	{
 		auto &port = mem->rd_ports[portidx];
-		dump_attrs(&port);
+		dump_attrs({mem->module, &port});
 		f << indent << "// memory " << mem->memid.str() << " read port " << portidx << "\n";
 		if (port.clk_enable) {
 			log_assert(!for_debug);
@@ -1975,7 +1981,7 @@ struct CxxrtlWorker {
 		log_assert(!for_debug);
 		for (int portidx = 0; portidx < GetSize(mem->wr_ports); portidx++) {
 			auto &port = mem->wr_ports[portidx];
-			dump_attrs(&port);
+			dump_attrs({mem->module, &port});
 			f << indent << "// memory " << mem->memid.str() << " write port " << portidx << "\n";
 			if (port.clk_enable) {
 				RTLIL::SigBit clk_bit = port.clk[0];
@@ -2036,8 +2042,8 @@ struct CxxrtlWorker {
 		else if (wire->port_output)
 			f << "/*output*/ ";
 		f << (wire_type.is_buffered() ? "wire" : "value");
-		if (wire->module->has_attribute(ID(cxxrtl_blackbox)) && wire->has_attribute(ID(cxxrtl_width))) {
-			f << "<" << wire->get_string_attribute(ID(cxxrtl_width)) << ">";
+		if (wire->module->attributes.has(ID(cxxrtl_blackbox)) && wire->attributes.has(ID(cxxrtl_width))) {
+			f << "<" << wire->attributes.get_string(ID(cxxrtl_width)) << ">";
 		} else {
 			f << "<" << wire->width << ">";
 		}
@@ -2122,7 +2128,7 @@ struct CxxrtlWorker {
 				for (auto &init : mem.inits) {
 					if (init.removed)
 						continue;
-					dump_attrs(&init);
+					dump_attrs({mem.module, &init});
 					int words = GetSize(init.data) / mem.width;
 					f << indent << "static const value<" << mem.width << "> ";
 					f << "mem_init_" << ++mem_init_idx << "[" << words << "] {";
@@ -2152,7 +2158,7 @@ struct CxxrtlWorker {
 					continue;
 				f << indent << mangle(cell);
 				RTLIL::Module *cell_module = module->design->module(cell->type);
-				if (cell_module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+				if (cell_module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 					f << "->reset();\n";
 				} else {
 					f << ".reset();\n";
@@ -2165,7 +2171,7 @@ struct CxxrtlWorker {
 	{
 		inc_indent();
 			f << indent << "bool converged = " << (eval_converges.at(module) ? "true" : "false") << ";\n";
-			if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+			if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 				for (auto wire : module->wires()) {
 					if (edge_wires[wire]) {
 						for (auto edge_type : edge_types) {
@@ -2263,7 +2269,7 @@ struct CxxrtlWorker {
 				if (wire_type.is_buffered())
 					f << indent << "if (" << mangle(wire) << ".commit(observer)) changed = true;\n";
 			}
-			if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+			if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 				for (auto &mem : mod_memories[module]) {
 					if (!writable_memories.count({module, mem.memid}))
 						continue;
@@ -2296,10 +2302,10 @@ struct CxxrtlWorker {
 			if (!metadata_item.first.isPublic())
 				continue;
 			if (metadata_item.second.size() > 64 && (metadata_item.second.flags & RTLIL::CONST_FLAG_STRING) == 0) {
-				f << indent << "/* attribute " << metadata_item.first.str().substr(1) << " is over 64 bits wide */\n";
+				f << indent << "/* attribute " << design->twines().str(metadata_item.first).substr(1) << " is over 64 bits wide */\n";
 				continue;
 			}
-			data += metadata_item.first.str().substr(1) + '\0';
+			data += design->twines().str(metadata_item.first).substr(1) + '\0';
 			// In Yosys, a real is a type of string.
 			if (metadata_item.second.flags & RTLIL::CONST_FLAG_REAL) {
 				double dvalue = std::stod(metadata_item.second.decode_string());
@@ -2333,10 +2339,10 @@ struct CxxrtlWorker {
 					if (!metadata_item.first.isPublic())
 						continue;
 					if (metadata_item.second.size() > 64 && (metadata_item.second.flags & RTLIL::CONST_FLAG_STRING) == 0) {
-						f << indent << "/* attribute " << metadata_item.first.str().substr(1) << " is over 64 bits wide */\n";
+						f << indent << "/* attribute " << design->twines().str(metadata_item.first).substr(1) << " is over 64 bits wide */\n";
 						continue;
 					}
-					f << indent << "{ " << escape_cxx_string(metadata_item.first.str().substr(1)) << ", ";
+					f << indent << "{ " << escape_cxx_string(design->twines().str(metadata_item.first).substr(1)) << ", ";
 					// In Yosys, a real is a type of string.
 					if (metadata_item.second.flags & RTLIL::CONST_FLAG_REAL) {
 						f << std::showpoint << std::stod(metadata_item.second.decode_string()) << std::noshowpoint;
@@ -2354,9 +2360,9 @@ struct CxxrtlWorker {
 		}
 	}
 
-	void dump_debug_attrs(const RTLIL::AttrObject *object, bool serialize = true)
+	void dump_debug_attrs(AttrSource source, bool serialize = true)
 	{
-		dict<RTLIL::IdString, RTLIL::Const> attributes = object->attributes;
+		dict<RTLIL::IdString, RTLIL::Const> attributes = export_attributes(source).to_dict();
 		// Inherently necessary to get access to the object, so a waste of space to emit.
 		attributes.erase(ID::hdlname);
 		// Internal Yosys attribute that should be removed but isn't.
@@ -2402,7 +2408,7 @@ struct CxxrtlWorker {
 						if (module_attrs.count(ID(hdlname))) {
 							f << escape_cxx_string(module_attrs.at(ID(hdlname)).decode_string());
 						} else {
-							f << escape_cxx_string(cell->get_string_attribute(ID(module)));
+							f << escape_cxx_string(cell->attributes.get_string(ID(module)));
 						}
 						f << ", ";
 						dump_serialized_metadata(module_attrs);
@@ -2438,7 +2444,7 @@ struct CxxrtlWorker {
 							bool has_driven_sync = false;
 							bool has_driven_comb = false;
 							bool has_undriven = false;
-							if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+							if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 								for (auto bit : SigSpec(wire))
 									if (!bit_has_state.count(bit))
 										has_undriven = true;
@@ -2547,7 +2553,7 @@ struct CxxrtlWorker {
 						}
 					}
 				}
-				if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+				if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 					for (auto &mem : mod_memories[module]) {
 						if (!mem.memid.isPublic())
 							continue;
@@ -2563,7 +2569,7 @@ struct CxxrtlWorker {
 				}
 			dec_indent();
 			f << indent << "}\n";
-			if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+			if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 				for (auto cell : module->cells()) {
 					if (is_internal_cell(cell->type))
 						continue;
@@ -2577,14 +2583,14 @@ struct CxxrtlWorker {
 		dec_indent();
 
 		log_debug("Debug information statistics for module `%s':\n", module);
-		log_debug("  Scopes: %zu", count_scopes);
+		log_debug("  Scopes: %zu\n", count_scopes);
 		log_debug("  Public wires: %zu, of which:\n", count_public_wires);
 		log_debug("    Member wires: %zu, of which:\n", count_member_wires);
 		log_debug("      Undriven:     %zu (incl. inputs)\n", count_undriven);
 		log_debug("      Driven sync:  %zu\n", count_driven_sync);
 		log_debug("      Driven comb:  %zu\n", count_driven_comb);
 		log_debug("      Mixed driver: %zu\n", count_mixed_driver);
-		if (!module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+		if (!module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 			log_debug("    Inline wires:   %zu\n", count_inline_wires);
 			log_debug("    Alias wires:    %zu\n", count_alias_wires);
 			log_debug("    Const wires:    %zu\n", count_const_wires);
@@ -2596,8 +2602,8 @@ struct CxxrtlWorker {
 	void dump_module_intf(RTLIL::Module *module)
 	{
 		dump_attrs(module);
-		if (module->get_bool_attribute(ID(cxxrtl_blackbox))) {
-			if (module->has_attribute(ID(cxxrtl_template)))
+		if (module->attributes.get_bool(ID(cxxrtl_blackbox))) {
+			if (module->attributes.has(ID(cxxrtl_template)))
 				f << indent << "template" << template_params(module, /*is_decl=*/true) << "\n";
 			f << indent << "struct " << mangle(module) << " : public module {\n";
 			inc_indent();
@@ -2688,13 +2694,13 @@ struct CxxrtlWorker {
 					dump_attrs(cell);
 					RTLIL::Module *cell_module = module->design->module(cell->type);
 					log_assert(cell_module != nullptr);
-					if (cell_module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+					if (cell_module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 						f << indent << "std::unique_ptr<" << mangle(cell_module) << template_args(cell) << "> ";
 						f << mangle(cell) << " = " << mangle(cell_module) << template_args(cell);
 						f << "::create(" << escape_cxx_string(get_hdl_name(cell)) << ", ";
 						dump_metadata_map(cell->parameters);
 						f << ", ";
-						dump_metadata_map(cell->attributes);
+						dump_metadata_map(export_attributes(cell).to_dict());
 						f << ");\n";
 					} else {
 						f << indent << mangle(cell_module) << " " << mangle(cell) << " {interior()};\n";
@@ -2746,7 +2752,7 @@ struct CxxrtlWorker {
 
 	void dump_module_impl(RTLIL::Module *module)
 	{
-		if (module->get_bool_attribute(ID(cxxrtl_blackbox)))
+		if (module->attributes.get_bool(ID(cxxrtl_blackbox)))
 			return;
 		f << indent << "void " << mangle(module) << "::reset() {\n";
 		dump_reset_method(module);
@@ -2774,18 +2780,19 @@ struct CxxrtlWorker {
 
 	void dump_design(RTLIL::Design *design)
 	{
+		this->design = design;
 		RTLIL::Module *top_module = nullptr;
 		std::vector<RTLIL::Module*> modules;
-		using Order = IdString::compare_ptr_by_name<RTLIL::NamedObject>;
+		using Order = IdString::compare_ptr_by_name<RTLIL::Module>;
 		TopoSort<RTLIL::Module*, Order> topo_design;
 		for (auto module : design->modules()) {
 			if (!design->selected_module(module))
 				continue;
-			if (module->get_bool_attribute(ID(cxxrtl_blackbox)))
+			if (module->attributes.get_bool(ID(cxxrtl_blackbox)))
 				modules.push_back(module); // cxxrtl blackboxes first
-			if (module->get_blackbox_attribute() || module->get_bool_attribute(ID(cxxrtl_blackbox)))
+			if (module->get_blackbox_attribute() || module->attributes.get_bool(ID(cxxrtl_blackbox)))
 				continue;
-			if (module->get_bool_attribute(ID::top))
+			if (module->attributes.get_bool(ID::top))
 				top_module = module;
 
 			topo_design.node(module);
@@ -2911,6 +2918,7 @@ struct CxxrtlWorker {
 
 	void analyze_design(RTLIL::Design *design)
 	{
+		this->design = design;
 		bool has_feedback_arcs = false;
 		bool has_buffered_comb_wires = false;
 
@@ -2928,7 +2936,7 @@ struct CxxrtlWorker {
 				mem.coalesce_inits();
 			}
 
-			if (module->get_bool_attribute(ID(cxxrtl_blackbox))) {
+			if (module->attributes.get_bool(ID(cxxrtl_blackbox))) {
 				for (auto port : module->ports) {
 					RTLIL::Wire *wire = module->wire(port);
 					if (wire->port_input && !wire->port_output) {
@@ -2936,13 +2944,13 @@ struct CxxrtlWorker {
 					} else if (wire->port_input || wire->port_output) {
 						wire_types[wire] = debug_wire_types[wire] = {WireType::BUFFERED};
 					}
-					if (wire->has_attribute(ID(cxxrtl_edge))) {
+					if (wire->attributes.has(ID(cxxrtl_edge))) {
 						RTLIL::Const edge_attr = wire->attributes[ID(cxxrtl_edge)];
 						if (!(edge_attr.flags & RTLIL::CONST_FLAG_STRING) || (int)edge_attr.decode_string().size() != GetSize(wire))
 							log_cmd_error("Attribute `cxxrtl_edge' of port `%s.%s' is not a string with one character per bit.\n",
 							              module, log_signal(wire));
 
-						std::string edges = wire->get_string_attribute(ID(cxxrtl_edge));
+						std::string edges = wire->attributes.get_string(ID(cxxrtl_edge));
 						for (int i = 0; i < GetSize(wire); i++) {
 							RTLIL::SigSpec wire_sig = wire;
 							switch (edges[i]) {
@@ -2966,7 +2974,7 @@ struct CxxrtlWorker {
 			}
 
 			for (auto wire : module->wires())
-				if (wire->has_attribute(ID::init))
+				if (wire->attributes.has(ID::init))
 					wire_init[wire] = wire->attributes.at(ID::init);
 
 			// Construct a flow graph where each node is a basic computational operation generally corresponding
@@ -2986,12 +2994,12 @@ struct CxxrtlWorker {
 				RTLIL::Module *cell_module = design->module(cell->type);
 				if (cell_module &&
 				    cell_module->get_blackbox_attribute() &&
-				    !cell_module->get_bool_attribute(ID(cxxrtl_blackbox)))
+				    !cell_module->attributes.get_bool(ID(cxxrtl_blackbox)))
 					log_cmd_error("External blackbox cell `%s' is not marked as a CXXRTL blackbox.\n", cell->type.unescape());
 
 				if (cell_module &&
-				    cell_module->get_bool_attribute(ID(cxxrtl_blackbox)) &&
-				    cell_module->get_bool_attribute(ID(cxxrtl_template)))
+				    cell_module->attributes.get_bool(ID(cxxrtl_blackbox)) &&
+				    cell_module->attributes.get_bool(ID(cxxrtl_template)))
 					blackbox_specializations[cell_module].insert(template_args(cell));
 
 				flow.add_node(cell);
@@ -3128,14 +3136,14 @@ struct CxxrtlWorker {
 				wire_type = {WireType::BUFFERED};
 
 				if (feedback_wires[wire]) continue;
-				if (wire->port_output && !module->get_bool_attribute(ID::top)) continue;
+				if (wire->port_output && !module->attributes.get_bool(ID::top)) continue;
 				if (!wire->name.isPublic() && !unbuffer_internal) continue;
 				if (wire->name.isPublic() && !unbuffer_public) continue;
 				if (flow.wire_sync_defs.count(wire) > 0) continue;
 				wire_type = {WireType::MEMBER};
 
 				if (edge_wires[wire]) continue;
-				if (wire->get_bool_attribute(ID::keep)) continue;
+				if (wire->attributes.get_bool(ID::keep)) continue;
 				if (wire->port_input || wire->port_output) continue;
 				if (!wire->name.isPublic() && !localize_internal) continue;
 				if (wire->name.isPublic() && !localize_public) continue;
@@ -3415,7 +3423,7 @@ struct CxxrtlWorker {
 		has_sync_init = false;
 
 		for (auto module : design->modules()) {
-			if (module->get_blackbox_attribute() && !module->has_attribute(ID(cxxrtl_blackbox)))
+			if (module->get_blackbox_attribute() && !module->attributes.has(ID(cxxrtl_blackbox)))
 				continue;
 
 			if (!design->selected_whole_module(module))
@@ -3858,7 +3866,7 @@ struct CxxrtlBackend : public Backend {
 			intf_f.open(worker.intf_filename, std::ofstream::trunc);
 			if (intf_f.fail())
 				log_cmd_error("Can't open file `%s' for writing: %s\n",
-				              worker.intf_filename.c_str(), strerror(errno));
+				              worker.intf_filename, strerror(errno));
 
 			worker.intf_f = &intf_f;
 		}

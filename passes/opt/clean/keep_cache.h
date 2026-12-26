@@ -95,7 +95,7 @@ private:
 			ScanCells scan_cells, std::vector<Module*> &worklist) const
 	{
 		MonotonicFlag keep_module;
-		if (module->get_bool_attribute(ID::keep)) {
+		if (module->attributes.get_bool(ID::keep)) {
 			if (scan_cells == MINIMUM_CELLS)
 				return true;
 			keep_module.set();
@@ -128,7 +128,7 @@ private:
 			}
 			for (int i : ctx.item_range(const_module->wires_size())) {
 				Wire *wire = const_module->wire_at(i);
-				if (wire->get_bool_attribute(ID::keep)) {
+				if (wire->attributes.get_bool(ID::keep)) {
 					keep_module.set();
 					return;
 				}
@@ -145,13 +145,10 @@ private:
 
 	static bool keep_cell(Cell *cell, bool purge_mode)
 	{
-		if (cell->type.in(ID($assert), ID($assume), ID($live), ID($fair), ID($cover)))
+		if (StaticCellTypes::categories.has_side_effect(cell->type))
 			return true;
 
 		if (cell->type.in(ID($overwrite_tag)))
-			return true;
-
-		if (cell->type == ID($print) || cell->type == ID($check))
 			return true;
 
 		if (cell->has_keep_attr())

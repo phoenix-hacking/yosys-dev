@@ -18,6 +18,7 @@
  */
 
 #include "simplemap.h"
+#include "kernel/attributes/transfer.h"
 #include "kernel/sigtools.h"
 #include "kernel/ff.h"
 #include <stdlib.h>
@@ -26,14 +27,6 @@
 
 USING_YOSYS_NAMESPACE
 YOSYS_NAMESPACE_BEGIN
-
-static void transfer_attr (Cell* to, const Cell* from, IdString attr) {
-	if (from->has_attribute(attr))
-		to->attributes[attr] = from->attributes.at(attr);
-}
-static void transfer_src (Cell* to, const Cell* from) {
-	transfer_attr(to, from, ID::src);
-}
 
 void simplemap_not(RTLIL::Module *module, RTLIL::Cell *cell)
 {
@@ -44,7 +37,7 @@ void simplemap_not(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	for (int i = 0; i < GetSize(sig_y); i++) {
 		RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_NOT_));
-		transfer_src(gate, cell);
+		slice_attributes(gate, cell, {i});
 		gate->setPort(ID::A, sig_a[i]);
 		gate->setPort(ID::Y, sig_y[i]);
 	}
@@ -104,7 +97,7 @@ void simplemap_bitop(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	for (int i = 0; i < GetSize(sig_y); i++) {
 		RTLIL::Cell *gate = module->addCell(NEW_ID, gate_type);
-		transfer_src(gate, cell);
+		slice_attributes(gate, cell, {i});
 		gate->setPort(ID::A, sig_a[i]);
 		gate->setPort(ID::B, sig_b[i]);
 		gate->setPort(ID::Y, sig_y[i]);
@@ -155,7 +148,7 @@ void simplemap_reduce(RTLIL::Module *module, RTLIL::Cell *cell)
 			}
 
 			RTLIL::Cell *gate = module->addCell(NEW_ID, gate_type);
-			transfer_src(gate, cell);
+			absorb_attributes(gate, cell);
 			gate->setPort(ID::A, sig_a[i]);
 			gate->setPort(ID::B, sig_a[i+1]);
 			gate->setPort(ID::Y, sig_t[i/2]);
@@ -168,7 +161,7 @@ void simplemap_reduce(RTLIL::Module *module, RTLIL::Cell *cell)
 	if (cell->type == ID($reduce_xnor)) {
 		RTLIL::SigSpec sig_t = module->addWire(NEW_ID);
 		RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_NOT_));
-		transfer_src(gate, cell);
+		absorb_attributes(gate, cell);
 		gate->setPort(ID::A, sig_a);
 		gate->setPort(ID::Y, sig_t);
 		last_output_cell = gate;
@@ -179,6 +172,7 @@ void simplemap_reduce(RTLIL::Module *module, RTLIL::Cell *cell)
 		module->connect(RTLIL::SigSig(sig_y, sig_a));
 	} else {
 		last_output_cell->setPort(ID::Y, sig_y);
+		slice_attributes(last_output_cell, cell, {0});
 	}
 }
 
@@ -196,7 +190,7 @@ static void logic_reduce(RTLIL::Module *module, RTLIL::SigSpec &sig, RTLIL::Cell
 			}
 
 			RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_OR_));
-			transfer_src(gate, cell);
+			absorb_attributes(gate, cell);
 			gate->setPort(ID::A, sig[i]);
 			gate->setPort(ID::B, sig[i+1]);
 			gate->setPort(ID::Y, sig_t[i/2]);
@@ -225,7 +219,7 @@ void simplemap_lognot(RTLIL::Module *module, RTLIL::Cell *cell)
 	}
 
 	RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_NOT_));
-	transfer_src(gate, cell);
+	slice_attributes(gate, cell, {0});
 	gate->setPort(ID::A, sig_a);
 	gate->setPort(ID::Y, sig_y);
 }
@@ -254,7 +248,7 @@ void simplemap_logbin(RTLIL::Module *module, RTLIL::Cell *cell)
 	log_assert(!gate_type.empty());
 
 	RTLIL::Cell *gate = module->addCell(NEW_ID, gate_type);
-	transfer_src(gate, cell);
+	slice_attributes(gate, cell, {0});
 	gate->setPort(ID::A, sig_a);
 	gate->setPort(ID::B, sig_b);
 	gate->setPort(ID::Y, sig_y);
@@ -270,19 +264,22 @@ void simplemap_eqne(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	RTLIL::SigSpec xor_out = module->addWire(NEW_ID, max(GetSize(sig_a), GetSize(sig_b)));
 	RTLIL::Cell *xor_cell = module->addXor(NEW_ID, sig_a, sig_b, xor_out, is_signed);
-	transfer_src(xor_cell, cell);
+	absorb_attributes(xor_cell, cell);
 	simplemap_bitop(module, xor_cell);
 	module->remove(xor_cell);
 
 	RTLIL::SigSpec reduce_out = is_ne ? sig_y : module->addWire(NEW_ID);
 	RTLIL::Cell *reduce_cell = module->addReduceOr(NEW_ID, xor_out, reduce_out);
-	transfer_src(reduce_cell, cell);
+	if (is_ne)
+		slice_attributes(reduce_cell, cell, {0});
+	else
+		absorb_attributes(reduce_cell, cell);
 	simplemap_reduce(module, reduce_cell);
 	module->remove(reduce_cell);
 
 	if (!is_ne) {
 		RTLIL::Cell *not_cell = module->addLogicNot(NEW_ID, reduce_out, sig_y);
-		transfer_src(not_cell, cell);
+		slice_attributes(not_cell, cell, {0});
 		simplemap_lognot(module, not_cell);
 		module->remove(not_cell);
 	}
@@ -296,7 +293,7 @@ void simplemap_mux(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	for (int i = 0; i < GetSize(sig_y); i++) {
 		RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_MUX_));
-		transfer_src(gate, cell);
+		slice_attributes(gate, cell, {i});
 		gate->setPort(ID::A, sig_a[i]);
 		gate->setPort(ID::B, sig_b[i]);
 		gate->setPort(ID::S, cell->getPort(ID::S));
@@ -313,7 +310,7 @@ void simplemap_bwmux(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	for (int i = 0; i < GetSize(sig_y); i++) {
 		RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_MUX_));
-		transfer_src(gate, cell);
+		slice_attributes(gate, cell, {i});
 		gate->setPort(ID::A, sig_a[i]);
 		gate->setPort(ID::B, sig_b[i]);
 		gate->setPort(ID::S, sig_s[i]);
@@ -329,7 +326,7 @@ void simplemap_tribuf(RTLIL::Module *module, RTLIL::Cell *cell)
 
 	for (int i = 0; i < GetSize(sig_y); i++) {
 		RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_TBUF_));
-		transfer_src(gate, cell);
+		slice_attributes(gate, cell, {i});
 		gate->setPort(ID::A, sig_a[i]);
 		gate->setPort(ID::E, sig_e);
 		gate->setPort(ID::Y, sig_y[i]);
@@ -347,7 +344,10 @@ void simplemap_bmux(RTLIL::Module *module, RTLIL::Cell *cell)
 		for (int i = 0; i < GetSize(new_data); i += width) {
 			for (int k = 0; k < width; k++) {
 				RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_MUX_));
-				transfer_src(gate, cell);
+				if (idx == GetSize(sel) - 1)
+					slice_attributes(gate, cell, {k});
+				else
+					absorb_attributes(gate, cell);
 				gate->setPort(ID::A, data[i*2+k]);
 				gate->setPort(ID::B, data[i*2+width+k]);
 				gate->setPort(ID::S, sel[idx]);
@@ -370,7 +370,10 @@ void simplemap_lut(RTLIL::Module *module, RTLIL::Cell *cell)
 		SigSpec new_lut_data = module->addWire(NEW_ID, GetSize(lut_data)/2);
 		for (int i = 0; i < GetSize(lut_data); i += 2) {
 			RTLIL::Cell *gate = module->addCell(NEW_ID, ID($_MUX_));
-			transfer_src(gate, cell);
+			if (GetSize(lut_data) == 2)
+				slice_attributes(gate, cell, {0});
+			else
+				absorb_attributes(gate, cell);
 			gate->setPort(ID::A, lut_data[i]);
 			gate->setPort(ID::B, lut_data[i+1]);
 			gate->setPort(ID::S, lut_ctrl[idx]);
@@ -406,10 +409,11 @@ void simplemap_sop(RTLIL::Module *module, RTLIL::Cell *cell)
 			}
 		}
 
-		products.append(GetSize(in) > 0 ? module->Eq(NEW_ID, in, pat) : State::S1);
+		products.append(GetSize(in) > 0 ? module->Eq(NEW_ID, in, pat, false, cell->attributes.get_src()) : State::S1);
 	}
 
-	module->connect(cell->getPort(ID::Y), module->ReduceOr(NEW_ID, products));
+	RTLIL::Cell *reduce_cell = module->addReduceOr(NEW_ID, products, cell->getPort(ID::Y));
+	slice_attributes(reduce_cell, cell, {0});
 }
 
 void simplemap_slice(RTLIL::Module *module, RTLIL::Cell *cell)
@@ -458,7 +462,7 @@ void simplemap_pmux(RTLIL::Module *module, RTLIL::Cell *cell)
 		// Implement: B_AND_BITS = B_AND_S[WIDTH*j+i]
 		for (int j = 0; j < s_width; j++) {
 			RTLIL::Cell *and_gate = module->addCell(NEW_ID, ID($_AND_));
-			transfer_src(and_gate, cell);
+			absorb_attributes(and_gate, cell);
 			and_gate->setPort(ID::A, sig_b[j * width + i]);
 			and_gate->setPort(ID::B, sig_s[j]);
 
@@ -472,7 +476,7 @@ void simplemap_pmux(RTLIL::Module *module, RTLIL::Cell *cell)
 
 		// Implement: Y[i] = |S ? Y_B[i] : A[i]
 		RTLIL::Cell *mux_gate = module->addCell(NEW_ID, ID($_MUX_));
-		transfer_src(mux_gate, cell);
+		slice_attributes(mux_gate, cell, {i});
 		mux_gate->setPort(ID::A, sig_a[i]);
 		mux_gate->setPort(ID::B, b_and_bits);
 		mux_gate->setPort(ID::S, any_s);
@@ -480,66 +484,53 @@ void simplemap_pmux(RTLIL::Module *module, RTLIL::Cell *cell)
 	}
 }
 
-void simplemap_get_mappers(dict<IdString, void(*)(RTLIL::Module*, RTLIL::Cell*)> &mappers)
+SimplemapFn simplemap_mapper(IdString type)
 {
-	mappers[ID($not)]         = simplemap_not;
-	mappers[ID($pos)]         = simplemap_pos;
-	mappers[ID($buf)]         = simplemap_buf;
-	mappers[ID($and)]         = simplemap_bitop;
-	mappers[ID($or)]          = simplemap_bitop;
-	mappers[ID($xor)]         = simplemap_bitop;
-	mappers[ID($xnor)]        = simplemap_bitop;
-	mappers[ID($bweqx)]       = simplemap_bitop;
-	mappers[ID($reduce_and)]  = simplemap_reduce;
-	mappers[ID($reduce_or)]   = simplemap_reduce;
-	mappers[ID($reduce_xor)]  = simplemap_reduce;
-	mappers[ID($reduce_xnor)] = simplemap_reduce;
-	mappers[ID($reduce_bool)] = simplemap_reduce;
-	mappers[ID($logic_not)]   = simplemap_lognot;
-	mappers[ID($logic_and)]   = simplemap_logbin;
-	mappers[ID($logic_or)]    = simplemap_logbin;
-	mappers[ID($eq)]          = simplemap_eqne;
-	mappers[ID($eqx)]         = simplemap_eqne;
-	mappers[ID($ne)]          = simplemap_eqne;
-	mappers[ID($nex)]         = simplemap_eqne;
-	mappers[ID($mux)]         = simplemap_mux;
-	mappers[ID($pmux)]        = simplemap_pmux;
-	mappers[ID($bwmux)]       = simplemap_bwmux;
-	mappers[ID($tribuf)]      = simplemap_tribuf;
-	mappers[ID($bmux)]        = simplemap_bmux;
-	mappers[ID($lut)]         = simplemap_lut;
-	mappers[ID($sop)]         = simplemap_sop;
-	mappers[ID($slice)]       = simplemap_slice;
-	mappers[ID($concat)]      = simplemap_concat;
-	mappers[ID($sr)]          = simplemap_ff;
-	mappers[ID($ff)]          = simplemap_ff;
-	mappers[ID($dff)]         = simplemap_ff;
-	mappers[ID($dffe)]        = simplemap_ff;
-	mappers[ID($dffsr)]       = simplemap_ff;
-	mappers[ID($dffsre)]      = simplemap_ff;
-	mappers[ID($adff)]        = simplemap_ff;
-	mappers[ID($sdff)]        = simplemap_ff;
-	mappers[ID($adffe)]       = simplemap_ff;
-	mappers[ID($sdffe)]       = simplemap_ff;
-	mappers[ID($sdffce)]      = simplemap_ff;
-	mappers[ID($aldff)]       = simplemap_ff;
-	mappers[ID($aldffe)]      = simplemap_ff;
-	mappers[ID($dlatch)]      = simplemap_ff;
-	mappers[ID($adlatch)]     = simplemap_ff;
-	mappers[ID($dlatchsr)]    = simplemap_ff;
+	if (type == ID($not))
+		return simplemap_not;
+	if (type == ID($pos))
+		return simplemap_pos;
+	if (type == ID($buf))
+		return simplemap_buf;
+	if (type.in(ID($and), ID($or), ID($xor), ID($xnor), ID($bweqx)))
+		return simplemap_bitop;
+	if (type.in(ID($reduce_and), ID($reduce_or), ID($reduce_xor), ID($reduce_xnor), ID($reduce_bool)))
+		return simplemap_reduce;
+	if (type == ID($logic_not))
+		return simplemap_lognot;
+	if (type.in(ID($logic_and), ID($logic_or)))
+		return simplemap_logbin;
+	if (type.in(ID($eq), ID($eqx), ID($ne), ID($nex)))
+		return simplemap_eqne;
+	if (type == ID($mux))
+		return simplemap_mux;
+	if (type == ID($pmux))
+		return simplemap_pmux;
+	if (type == ID($bwmux))
+		return simplemap_bwmux;
+	if (type == ID($tribuf))
+		return simplemap_tribuf;
+	if (type == ID($bmux))
+		return simplemap_bmux;
+	if (type == ID($lut))
+		return simplemap_lut;
+	if (type == ID($sop))
+		return simplemap_sop;
+	if (type == ID($slice))
+		return simplemap_slice;
+	if (type == ID($concat))
+		return simplemap_concat;
+	if (type.in(ID($sr), ID($ff), ID($dff), ID($dffe), ID($dffsr), ID($dffsre), ID($adff), ID($sdff),
+			ID($adffe), ID($sdffe), ID($sdffce), ID($aldff), ID($aldffe), ID($dlatch), ID($adlatch), ID($dlatchsr)))
+		return simplemap_ff;
+	return nullptr;
 }
 
 void simplemap(RTLIL::Module *module, RTLIL::Cell *cell)
 {
-	static dict<IdString, void(*)(RTLIL::Module*, RTLIL::Cell*)> mappers;
-	static bool initialized_mappers = false;
-
-	if (!initialized_mappers) {
-		simplemap_get_mappers(mappers);
-		initialized_mappers = true;
-	}
-
-	mappers.at(cell->type)(module, cell);
+	SimplemapFn mapper = simplemap_mapper(cell->type);
+	log_assert(mapper != nullptr);
+	mapper(module, cell);
 }
 
 YOSYS_NAMESPACE_END
@@ -568,20 +559,18 @@ struct SimplemapPass : public Pass {
 		log_header(design, "Executing SIMPLEMAP pass (map simple cells to gate primitives).\n");
 		extra_args(args, 1, design);
 
-		dict<IdString, void(*)(RTLIL::Module*, RTLIL::Cell*)> mappers;
-		simplemap_get_mappers(mappers);
-
 		for (auto mod : design->modules()) {
 			if (!design->selected(mod) || mod->get_blackbox_attribute())
 				continue;
 			std::vector<RTLIL::Cell*> cells = mod->cells();
 			for (auto cell : cells) {
-				if (mappers.count(cell->type) == 0)
+				SimplemapFn mapper = simplemap_mapper(cell->type);
+				if (mapper == nullptr)
 					continue;
 				if (!design->selected(mod, cell))
 					continue;
 				log("Mapping %s.%s (%s).\n", mod, cell, cell->type.unescape());
-				mappers.at(cell->type)(mod, cell);
+				mapper(mod, cell);
 				mod->remove(cell);
 			}
 		}

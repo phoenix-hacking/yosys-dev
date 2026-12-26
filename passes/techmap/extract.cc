@@ -18,6 +18,7 @@
  */
 
 #include "kernel/register.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/sigtools.h"
 #include "kernel/log.h"
 #include "libs/subcircuit/subcircuit.h"
@@ -40,19 +41,20 @@ public:
 	{
 	}
 
-	bool compareAttributes(const std::set<RTLIL::IdString> &attr, const dict<RTLIL::IdString, RTLIL::Const> &needleAttr, const dict<RTLIL::IdString, RTLIL::Const> &haystackAttr)
+	bool compareAttributes(const std::set<RTLIL::IdString> &attr, const RTLIL::detail::ModuleChild *needle, const RTLIL::detail::ModuleChild *haystack)
 	{
 		for (auto &it : attr) {
-			size_t nc = needleAttr.count(it), hc = haystackAttr.count(it);
-			if (nc != hc || (nc > 0 && needleAttr.at(it) != haystackAttr.at(it)))
+			std::optional<RTLIL::Const> needle_value = needle ? export_attribute(needle, it) : std::nullopt;
+			std::optional<RTLIL::Const> haystack_value = haystack ? export_attribute(haystack, it) : std::nullopt;
+			if (needle_value != haystack_value)
 				return false;
 		}
 		return true;
 	}
 
-	RTLIL::Const unified_param(RTLIL::IdString cell_type, RTLIL::IdString param, RTLIL::Const value)
+	RTLIL::Const unified_param(const std::string &type_str, RTLIL::IdString param, RTLIL::Const value)
 	{
-		if (!cell_type.begins_with("$") || cell_type.begins_with("$_"))
+		if (!type_str.starts_with("$") || type_str.starts_with("$_"))
 			return value;
 
 	#define param_bool(_n) if (param == _n) return value.as_bool();
@@ -105,34 +107,35 @@ public:
 
 		if (!ignore_parameters) {
 			std::map<RTLIL::IdString, RTLIL::Const> needle_param, haystack_param;
+			std::string needle_type = needleCell->type.str();
+			std::string haystack_type = haystackCell->type.str();
 			for (auto &it : needleCell->parameters)
 				if (!ignored_parameters.count(std::pair<RTLIL::IdString, RTLIL::IdString>(needleCell->type, it.first)))
-					needle_param[it.first] = unified_param(needleCell->type, it.first, it.second);
+					needle_param[it.first] = unified_param(needle_type, it.first, it.second);
 			for (auto &it : haystackCell->parameters)
 				if (!ignored_parameters.count(std::pair<RTLIL::IdString, RTLIL::IdString>(haystackCell->type, it.first)))
-					haystack_param[it.first] = unified_param(haystackCell->type, it.first, it.second);
+					haystack_param[it.first] = unified_param(haystack_type, it.first, it.second);
 			if (needle_param != haystack_param)
 				return false;
 		}
 
-		if (cell_attr.size() > 0 && !compareAttributes(cell_attr, needleCell->attributes, haystackCell->attributes))
+		if (cell_attr.size() > 0 && !compareAttributes(cell_attr, needleCell, haystackCell))
 			return false;
 
 		if (wire_attr.size() > 0)
 		{
 			RTLIL::Wire *lastNeedleWire = nullptr;
 			RTLIL::Wire *lastHaystackWire = nullptr;
-			dict<RTLIL::IdString, RTLIL::Const> emptyAttr;
 
 			for (auto &conn : needleCell->connections())
 			{
 				RTLIL::SigSpec needleSig = conn.second;
-				RTLIL::SigSpec haystackSig = haystackCell->getPort(portMapping.at(conn.first.str()));
+				RTLIL::SigSpec haystackSig = haystackCell->getPort(haystackCell->twines().add(portMapping.at(needleCell->twines().str(conn.first))));
 
 				for (int i = 0; i < min(needleSig.size(), haystackSig.size()); i++) {
 					RTLIL::Wire *needleWire = needleSig[i].wire, *haystackWire = haystackSig[i].wire;
 					if (needleWire != lastNeedleWire || haystackWire != lastHaystackWire)
-						if (!compareAttributes(wire_attr, needleWire ? needleWire->attributes : emptyAttr, haystackWire ? haystackWire->attributes : emptyAttr))
+						if (!compareAttributes(wire_attr, needleWire, haystackWire))
 							return false;
 					lastNeedleWire = needleWire, lastHaystackWire = haystackWire;
 				}
@@ -149,18 +152,19 @@ struct bit_ref_t {
 };
 
 bool module2graph(SubCircuit::Graph &graph, RTLIL::Module *mod, bool constports, RTLIL::Design *sel = nullptr,
-		int max_fanout = -1, std::set<std::pair<RTLIL::IdString, RTLIL::IdString>> *split = nullptr)
+		int max_fanout = -1, std::set<std::pair<std::string, std::string>> *split = nullptr)
 {
 	SigMap sigmap(mod);
 	std::map<RTLIL::SigBit, bit_ref_t> sig_bit_ref;
+	auto &tw = mod->twines();
 
 	if (sel && !sel->selected(mod)) {
-		log("  Skipping module %s as it is not selected.\n", mod->name.unescape());
+		log("  Skipping module %s as it is not selected.\n", mod);
 		return false;
 	}
 
 	if (mod->processes.size() > 0) {
-		log("  Skipping module %s as it contains unprocessed processes.\n", mod->name.unescape());
+		log("  Skipping module %s as it contains unprocessed processes.\n", mod);
 		return false;
 	}
 
@@ -206,9 +210,9 @@ bool module2graph(SubCircuit::Graph &graph, RTLIL::Module *mod, bool constports,
 
 		for (auto &conn : cell->connections())
 		{
-			graph.createPort(cell->name.str(), conn.first.str(), conn.second.size());
+			graph.createPort(cell->name.str(), tw.str(conn.first), conn.second.size());
 
-			if (split && split->count(std::pair<RTLIL::IdString, RTLIL::IdString>(cell->type, conn.first)) > 0)
+			if (split && split->count(std::pair<std::string, std::string>(cell->type.str(), tw.str(conn.first))) > 0)
 				continue;
 
 			RTLIL::SigSpec conn_sig = conn.second;
@@ -224,9 +228,9 @@ bool module2graph(SubCircuit::Graph &graph, RTLIL::Module *mod, bool constports,
 						if (bit == RTLIL::State::S0) node = "$const$0";
 						if (bit == RTLIL::State::S1) node = "$const$1";
 						if (bit == RTLIL::State::Sz) node = "$const$z";
-						graph.createConnection(cell->name.str(), conn.first.str(), i, node, "\\Y", 0);
+						graph.createConnection(cell->name.str(), tw.str(conn.first), i, node, "\\Y", 0);
 					} else
-						graph.createConstant(cell->name.str(), conn.first.str(), i, int(bit.data));
+						graph.createConstant(cell->name.str(), tw.str(conn.first), i, int(bit.data));
 					continue;
 				}
 
@@ -239,12 +243,12 @@ bool module2graph(SubCircuit::Graph &graph, RTLIL::Module *mod, bool constports,
 				if (sig_bit_ref.count(bit) == 0) {
 					bit_ref_t &bit_ref = sig_bit_ref[bit];
 					bit_ref.cell = cell->name.str();
-					bit_ref.port = conn.first.str();
+					bit_ref.port = tw.str(conn.first);
 					bit_ref.bit = i;
 				}
 
 				bit_ref_t &bit_ref = sig_bit_ref[bit];
-				graph.createConnection(bit_ref.cell, bit_ref.port, bit_ref.bit, cell->name.str(), conn.first.str(), i);
+				graph.createConnection(bit_ref.cell, bit_ref.port, bit_ref.bit, cell->name.str(), tw.str(conn.first), i);
 			}
 		}
 	}
@@ -289,17 +293,18 @@ bool module2graph(SubCircuit::Graph &graph, RTLIL::Module *mod, bool constports,
 RTLIL::Cell *replace(RTLIL::Module *needle, RTLIL::Module *haystack, SubCircuit::Solver::Result &match)
 {
 	SigMap sigmap(needle);
-	SigSet<std::pair<RTLIL::IdString, int>> sig2port;
+	SigSet<std::pair<IdString, int>> sig2port;
+	auto &tw = needle->twines();
 
 	// create new cell
-	RTLIL::Cell *cell = haystack->addCell(stringf("$extract$%s$%d", needle->name, autoidx++), needle->name);
+	RTLIL::Cell *cell = haystack->addCell(stringf("$extract$%s$%d", needle->name, haystack->twines().next_autoidx()), haystack->twines().copy_from(tw, needle->name));
 
-	// create cell ports
 	for (auto wire : needle->wires()) {
 		if (wire->port_id > 0) {
+			IdString portname = haystack->twines().add(tw.str(wire->name));
 			for (int i = 0; i < wire->width; i++)
-				sig2port.insert(sigmap(RTLIL::SigSpec(wire, i)), std::pair<RTLIL::IdString, int>(wire->name, i));
-			cell->setPort(wire->name, RTLIL::SigSpec(RTLIL::State::Sz, wire->width));
+				sig2port.insert(sigmap(RTLIL::SigSpec(wire, i)), std::pair<IdString, int>(portname, i));
+			cell->setPort(portname, RTLIL::SigSpec(RTLIL::State::Sz, wire->width));
 		}
 	}
 
@@ -315,10 +320,10 @@ RTLIL::Cell *replace(RTLIL::Module *needle, RTLIL::Module *haystack, SubCircuit:
 
 		for (auto &conn : needle_cell->connections()) {
 			RTLIL::SigSpec sig = sigmap(conn.second);
-			if (mapping.portMapping.count(conn.first.str()) > 0 && sig2port.has(sigmap(sig))) {
+			if (mapping.portMapping.count(tw.str(conn.first)) > 0 && sig2port.has(sigmap(sig))) {
 				for (int i = 0; i < sig.size(); i++)
 				for (auto &port : sig2port.find(sig[i])) {
-					RTLIL::SigSpec bitsig = haystack_cell->getPort(mapping.portMapping[conn.first.str()]).extract(i, 1);
+					RTLIL::SigSpec bitsig = haystack_cell->getPort(haystack_cell->twines().add(mapping.portMapping[tw.str(conn.first)])).extract(i, 1);
 					RTLIL::SigSpec new_sig = cell->getPort(port.first);
 					new_sig.replace(port.second, bitsig);
 					cell->setPort(port.first, new_sig);
@@ -335,9 +340,9 @@ RTLIL::Cell *replace(RTLIL::Module *needle, RTLIL::Module *haystack, SubCircuit:
 bool compareSortNeedleList(RTLIL::Module *left, RTLIL::Module *right)
 {
 	int left_idx = 0, right_idx = 0;
-	if (left->attributes.count(ID::extract_order) > 0)
+	if (left->attributes.has(ID::extract_order))
 		left_idx = left->attributes.at(ID::extract_order).as_int();
-	if (right->attributes.count(ID::extract_order) > 0)
+	if (right->attributes.has(ID::extract_order))
 		right_idx = right->attributes.at(ID::extract_order).as_int();
 	if (left_idx != right_idx)
 		return left_idx < right_idx;
@@ -452,7 +457,7 @@ struct ExtractPass : public Pass {
 		int mine_min_freq = 10;
 		int mine_limit_mod = -1;
 		int mine_max_fanout = -1;
-		std::set<std::pair<RTLIL::IdString, RTLIL::IdString>> mine_split;
+		std::set<std::pair<std::string, std::string>> mine_split;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); argidx++) {
@@ -483,7 +488,7 @@ struct ExtractPass : public Pass {
 				continue;
 			}
 			if (args[argidx] == "-mine_split" && argidx+2 < args.size()) {
-				mine_split.insert(std::pair<RTLIL::IdString, RTLIL::IdString>(RTLIL::escape_id(args[argidx+1]), RTLIL::escape_id(args[argidx+2])));
+				mine_split.insert(std::pair<std::string, std::string>(RTLIL::escape_id(args[argidx+1]), RTLIL::escape_id(args[argidx+2])));
 				argidx += 2;
 				continue;
 			}
@@ -540,11 +545,11 @@ struct ExtractPass : public Pass {
 				continue;
 			}
 			if (args[argidx] == "-cell_attr" && argidx+1 < args.size()) {
-				solver.cell_attr.insert(RTLIL::escape_id(args[++argidx]));
+				solver.cell_attr.insert(design->twines().add(RTLIL::escape_id(args[++argidx])));
 				continue;
 			}
 			if (args[argidx] == "-wire_attr" && argidx+1 < args.size()) {
-				solver.wire_attr.insert(RTLIL::escape_id(args[++argidx]));
+				solver.wire_attr.insert(design->twines().add(RTLIL::escape_id(args[++argidx])));
 				continue;
 			}
 			if (args[argidx] == "-ignore_parameters") {
@@ -552,7 +557,7 @@ struct ExtractPass : public Pass {
 				continue;
 			}
 			if (args[argidx] == "-ignore_param" && argidx+2 < args.size()) {
-				solver.ignored_parameters.insert(std::pair<RTLIL::IdString, RTLIL::IdString>(RTLIL::escape_id(args[argidx+1]), RTLIL::escape_id(args[argidx+2])));
+				solver.ignored_parameters.insert(std::pair<IdString, IdString>(design->twines().add(RTLIL::escape_id(args[argidx+1])), design->twines().add(RTLIL::escape_id(args[argidx+2]))));
 				argidx += 2;
 				continue;
 			}
@@ -581,32 +586,29 @@ struct ExtractPass : public Pass {
 		if (map_filenames.empty() && mine_outfile.empty())
 			log_cmd_error("Missing option -map <verilog_or_rtlil_file> or -mine <output_rtlil_file>.\n");
 
-		RTLIL::Design *map = nullptr;
+		RTLIL::Design map_design;
+		RTLIL::Design *map = &map_design;
 
 		if (!mine_mode)
 		{
-			map = new RTLIL::Design;
 			for (auto &filename : map_filenames)
 			{
 				if (filename.compare(0, 1, "%") == 0)
 				{
-					if (!saved_designs.count(filename.substr(1))) {
-						delete map;
-						log_cmd_error("Can't saved design `%s'.\n", filename.c_str()+1);
-					}
-					for (auto mod : saved_designs.at(filename.substr(1))->modules())
-						if (!map->has(mod->name))
-							map->add(mod->clone());
+					if (!saved_designs.count(filename.substr(1)))
+						log_cmd_error("Can't saved design `%s'.\n", filename.substr(1));
+					RTLIL::Design *saved = saved_designs.at(filename.substr(1)).get();
+					for (auto mod : saved->modules())
+						if (!map->has(map->twines().find_from(saved->twines(), mod->name)))
+							mod->clone(map);
 				}
 				else
 				{
 					std::ifstream f;
 					rewrite_filename(filename);
 					f.open(filename.c_str());
-					if (f.fail()) {
-						delete map;
+					if (f.fail())
 						log_cmd_error("Can't open map file `%s'.\n", filename);
-					}
 					Frontend::frontend_call(map, &f, filename, (filename.size() > 3 && filename.compare(filename.size()-3, std::string::npos, ".il") == 0 ? "rtlil" : "verilog"));
 					f.close();
 
@@ -665,16 +667,17 @@ struct ExtractPass : public Pass {
 
 				for (int i = 0; i < int(results.size()); i++) {
 					auto &result = results[i];
-					log("\nMatch #%d: (%s in %s)\n", i, result.needleGraphId, result.haystackGraphId);
+					log("\n");
+					log("Match #%d: (%s in %s)\n", i, result.needleGraphId, result.haystackGraphId);
 					for (const auto &it : result.mappings) {
-						log("  %s -> %s", it.first, it.second.haystackNodeId);
+						std::string message = stringf("  %s -> %s", it.first, it.second.haystackNodeId);
 						for (const auto & it2 : it.second.portMapping)
-							log(" %s:%s", it2.first, it2.second);
-						log("\n");
+							message += stringf(" %s:%s", it2.first, it2.second);
+						log("%s\n", message);
 					}
 					RTLIL::Cell *new_cell = replace(needle_map.at(result.needleGraphId), haystack_map.at(result.haystackGraphId), result);
 					design->select(haystack_map.at(result.haystackGraphId), new_cell);
-					log("  new cell: %s\n", new_cell->name.unescape());
+					log("  new cell: %s\n", new_cell);
 				}
 			}
 		}
@@ -685,18 +688,17 @@ struct ExtractPass : public Pass {
 			log_header(design, "Running miner from SubCircuit library.\n");
 			solver.mine(results, mine_cells_min, mine_cells_max, mine_min_freq, mine_limit_mod);
 
-			map = new RTLIL::Design;
-
 			int needleCounter = 0;
 			for (auto &result: results)
 			{
-				log("\nFrequent SubCircuit with %d nodes and %d matches:\n", int(result.nodes.size()), result.totalMatchesAfterLimits);
-				log("  primary match in %s:", haystack_map.at(result.graphId)->name.unescape());
-				for (auto &node : result.nodes)
-					log(" %s", RTLIL::unescape_id(node.nodeId));
 				log("\n");
+				log("Frequent SubCircuit with %d nodes and %d matches:\n", int(result.nodes.size()), result.totalMatchesAfterLimits);
+				std::string message = stringf("  primary match in %s:", haystack_map.at(result.graphId));
+				for (auto &node : result.nodes)
+					message += stringf(" %s", RTLIL::unescape_id(node.nodeId));
+				log("%s\n", message);
 				for (auto &it : result.matchesPerGraph)
-					log("  matches in %s: %d\n", haystack_map.at(it.first)->name.unescape(), it.second);
+					log("  matches in %s: %d\n", haystack_map.at(it.first), it.second);
 
 				RTLIL::Module *mod = haystack_map.at(result.graphId);
 				std::set<RTLIL::Cell*> cells;
@@ -715,12 +717,10 @@ struct ExtractPass : public Pass {
 							wires.insert(chunk.wire);
 				}
 
-				RTLIL::Module *newMod = new RTLIL::Module;
-				newMod->name = stringf("\\needle%05d_%s_%dx", needleCounter++, haystack_map.at(result.graphId)->name.unescape(), result.totalMatchesAfterLimits);
-				map->add(newMod);
+				RTLIL::Module *newMod = map->addModule(stringf("\\needle%05d_%s_%dx", needleCounter++, haystack_map.at(result.graphId), result.totalMatchesAfterLimits));
 
 				for (auto wire : wires) {
-					RTLIL::Wire *newWire = newMod->addWire(wire->name, wire->width);
+					RTLIL::Wire *newWire = newMod->addWire(map->twines().copy_from(design->twines(), wire->name), wire->width);
 					newWire->port_input = true;
 					newWire->port_output = true;
 				}
@@ -728,13 +728,13 @@ struct ExtractPass : public Pass {
 				newMod->fixup_ports();
 
 				for (auto cell : cells) {
-					RTLIL::Cell *newCell = newMod->addCell(cell->name, cell->type);
+					RTLIL::Cell *newCell = newMod->addCell(map->twines().copy_from(design->twines(), cell->name), cell->type.str());
 					newCell->parameters = cell->parameters;
 					for (auto &conn : cell->connections()) {
 						std::vector<SigChunk> chunks = sigmap(conn.second);
 						for (auto &chunk : chunks)
 							if (chunk.wire != nullptr)
-								chunk.wire = newMod->wire(chunk.wire->name);
+								chunk.wire = newMod->wire(map->twines().find_from(design->twines(), chunk.wire->name));
 						newCell->setPort(conn.first, chunks);
 					}
 				}
@@ -749,7 +749,6 @@ struct ExtractPass : public Pass {
 			f.close();
 		}
 
-		delete map;
 		log_pop();
 	}
 } ExtractPass;

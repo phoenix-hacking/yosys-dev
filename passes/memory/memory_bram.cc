@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/mem.h"
 #include "kernel/ffinit.h"
 
@@ -26,6 +27,8 @@ PRIVATE_NAMESPACE_BEGIN
 
 struct rules_t
 {
+	Design *design = nullptr;
+
 	struct portinfo_t {
 		int group, index, dupidx;
 		int wrmode, enable, transp, clocks, clkpol;
@@ -36,11 +39,19 @@ struct rules_t
 	};
 
 	struct bram_t {
-		IdString name;
+		PooledName name;
 		int variant;
 
 		int groups, abits, dbits, init;
 		vector<int> ports, wrmode, enable, transp, clocks, clkpol;
+
+		static std::string int_list_str(const vector<int> &values)
+		{
+			std::string str;
+			for (int v : values)
+				str += stringf("%4d", v);
+			return str;
+		}
 
 		void dump_config() const
 		{
@@ -50,12 +61,12 @@ struct rules_t
 			log("        dbits %d\n", dbits);
 			log("        groups %d\n", groups);
 
-			log("        ports "); for (int v : ports)  log("%4d", v); log("\n");
-			log("        wrmode"); for (int v : wrmode) log("%4d", v); log("\n");
-			log("        enable"); for (int v : enable) log("%4d", v); log("\n");
-			log("        transp"); for (int v : transp) log("%4d", v); log("\n");
-			log("        clocks"); for (int v : clocks) log("%4d", v); log("\n");
-			log("        clkpol"); for (int v : clkpol) log("%4d", v); log("\n");
+			log("        ports %s\n", int_list_str(ports));
+			log("        wrmode%s\n", int_list_str(wrmode));
+			log("        enable%s\n", int_list_str(enable));
+			log("        transp%s\n", int_list_str(transp));
+			log("        clocks%s\n", int_list_str(clocks));
+			log("        clkpol%s\n", int_list_str(clkpol));
 			log("      endbram\n");
 		}
 
@@ -95,7 +106,7 @@ struct rules_t
 			return portinfos;
 		}
 
-		void find_variant_params(dict<IdString, Const> &variant_params, const bram_t &other) const
+		void find_variant_params(TwinePool &twines, dict<IdString, Const> &variant_params, const bram_t &other) const
 		{
 			log_assert(name == other.name);
 
@@ -114,21 +125,22 @@ struct rules_t
 				if (ports[i] != other.ports[i])
 					log_error("Bram %s variants %d and %d have different number of %c-ports.\n", name.unescape(), variant, other.variant, 'A'+i);
 				if (wrmode[i] != other.wrmode[i])
-					variant_params[stringf("\\CFG_WRMODE_%c", 'A' + i)] = wrmode[i];
+					variant_params[twines.add(stringf("\\CFG_WRMODE_%c", 'A' + i))] = wrmode[i];
 				if (enable[i] != other.enable[i])
-					variant_params[stringf("\\CFG_ENABLE_%c", 'A' + i)] = enable[i];
+					variant_params[twines.add(stringf("\\CFG_ENABLE_%c", 'A' + i))] = enable[i];
 				if (transp[i] != other.transp[i])
-					variant_params[stringf("\\CFG_TRANSP_%c", 'A' + i)] = transp[i];
+					variant_params[twines.add(stringf("\\CFG_TRANSP_%c", 'A' + i))] = transp[i];
 				if (clocks[i] != other.clocks[i])
-					variant_params[stringf("\\CFG_CLOCKS_%c", 'A' + i)] = clocks[i];
+					variant_params[twines.add(stringf("\\CFG_CLOCKS_%c", 'A' + i))] = clocks[i];
 				if (clkpol[i] != other.clkpol[i])
-					variant_params[stringf("\\CFG_CLKPOL_%c", 'A' + i)] = clkpol[i];
+					variant_params[twines.add(stringf("\\CFG_CLKPOL_%c", 'A' + i))] = clkpol[i];
 			}
 		}
+
 	};
 
 	struct match_t {
-		IdString name;
+		PooledName name;
 		dict<string, int> min_limits, max_limits;
 		bool or_next_if_better, make_transp, make_outreg;
 		char shuffle_enable;
@@ -211,7 +223,7 @@ struct rules_t
 
 	void parse_bram()
 	{
-		IdString bram_name = RTLIL::escape_id(tokens[1]);
+		PooledName bram_name(design, design->twines().add(RTLIL::escape_id(tokens[1])));
 
 		if (GetSize(tokens) != 2)
 			syntax_error();
@@ -296,7 +308,7 @@ struct rules_t
 			syntax_error();
 
 		match_t data;
-		data.name = RTLIL::escape_id(tokens[1]);
+		data.name = PooledName(design, design->twines().add(RTLIL::escape_id(tokens[1])));
 		data.or_next_if_better = false;
 		data.make_transp = false;
 		data.make_outreg = false;
@@ -349,7 +361,7 @@ struct rules_t
 					size_t c1 = tokens[idx][0] == '!' ? 1 : 0;
 					size_t c2 = tokens[idx].find("=");
 					bool exists = (c1 == 0);
-					IdString key = RTLIL::escape_id(tokens[idx].substr(c1, c2));
+					IdString key = design->twines().add(RTLIL::escape_id(tokens[idx].substr(c1, c2)));
 					Const val = c2 != std::string::npos ? tokens[idx].substr(c2+1) : RTLIL::Const(1);
 
 					data.attributes.back().emplace_back(exists, key, map_case(val));
@@ -361,8 +373,9 @@ struct rules_t
 		}
 	}
 
-	void parse(string filename)
+	void parse(string filename, Design *design)
 	{
+		this->design = design;
 		rewrite_filename(filename);
 		infile.open(filename);
 		linecount = 0;
@@ -460,10 +473,10 @@ bool replace_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals, const 
 				shuffle_map.push_back(-1);
 		}
 
-		log("      Results of bit order shuffling:");
+		std::string message = "      Results of bit order shuffling:";
 		for (int v : shuffle_map)
-			log(" %d", v);
-		log("\n");
+			message += stringf(" %d", v);
+		log("%s\n", message);
 
 		// update mem_*, wr_*, and rd_* variables
 	} else {
@@ -715,21 +728,21 @@ grow_read_ports:;
 		for (auto it : match.min_limits) {
 			if (!match_properties.count(it.first))
 				log_error("Unknown property '%s' in match rule for bram type %s.\n",
-						it.first.c_str(), match.name.unescape());
+						it.first, match.name.unescape());
 			if (match_properties[it.first] >= it.second)
 				continue;
 			log("    Rule for bram type %s rejected: requirement 'min %s %d' not met.\n",
-					match.name.unescape(), it.first.c_str(), it.second);
+					match.name.unescape(), it.first, it.second);
 			return false;
 		}
 		for (auto it : match.max_limits) {
 			if (!match_properties.count(it.first))
 				log_error("Unknown property '%s' in match rule for bram type %s.\n",
-						it.first.c_str(), match.name.unescape());
+						it.first, match.name.unescape());
 			if (match_properties[it.first] <= it.second)
 				continue;
 			log("    Rule for bram type %s rejected: requirement 'max %s %d' not met.\n",
-					match.name.unescape(), it.first.c_str(), it.second);
+					match.name.unescape(), it.first, it.second);
 			return false;
 		}
 
@@ -739,8 +752,8 @@ grow_read_ports:;
 				bool exists = std::get<0>(term);
 				IdString key = std::get<1>(term);
 				const Const &value = std::get<2>(term);
-				auto it = mem.attributes.find(key);
-				if (it == mem.attributes.end()) {
+				std::optional<Const> attr = export_attribute(&mem, key);
+				if (!attr) {
 					if (exists)
 						continue;
 					found = true;
@@ -748,7 +761,7 @@ grow_read_ports:;
 				}
 				else if (!exists)
 					continue;
-				if (rules.map_case(it->second) != value)
+				if (rules.map_case(*attr) != value)
 					continue;
 				found = true;
 				break;
@@ -759,13 +772,13 @@ grow_read_ports:;
 				if (!exists)
 					ss << "!";
 				IdString key = std::get<1>(sums.front());
-				ss << key.unescape();
+				ss << PooledName(mem.module, key).unescape();
 				const Const &value = rules.map_case(std::get<2>(sums.front()));
 				if (exists && value != Const(1))
 					ss << "=\"" << value.decode_string() << "\"";
 
 				log("    Rule for bram type %s rejected: requirement 'attribute %s ...' not met.\n",
-						match.name.unescape(), ss.str().c_str());
+						match.name.unescape(), ss.str());
 				return false;
 			}
 		}
@@ -862,7 +875,7 @@ grow_read_ports:;
 
 	dict<IdString, Const> variant_params;
 	for (auto &other_bram : rules.brams.at(bram.name))
-		bram.find_variant_params(variant_params, other_bram);
+		bram.find_variant_params(module->twines(), variant_params, other_bram);
 
 	// actually replace that memory cell
 
@@ -873,7 +886,7 @@ grow_read_ports:;
 		for (int grid_a = 0; grid_a < acells; grid_a++)
 		for (int dupidx = 0; dupidx < dup_count; dupidx++)
 		{
-			Cell *c = module->addCell(module->uniquify(stringf("%s.%d.%d.%d", mem.memid, grid_d, grid_a, dupidx)), bram.name);
+			Cell *c = module->addCell(module->uniquify(stringf("%s.%d.%d.%d", mem.memid.str(), grid_d, grid_a, dupidx)), bram.name);
 			log("      Creating %s cell at grid position <%d %d %d>: %s\n", bram.name.unescape(), grid_d, grid_a, dupidx, c);
 
 			for (auto &vp : variant_params)
@@ -1018,10 +1031,10 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 	match_properties["bits"]   = match_properties["words"] * match_properties["dbits"];
 	match_properties["ports"]  = match_properties["wports"] + match_properties["rports"];
 
-	log("  Properties:");
+	std::string message = "  Properties:";
 	for (auto &it : match_properties)
-		log(" %s=%d", it.first, it.second);
-	log("\n");
+		message += stringf(" %s=%d", it.first, it.second);
+	log("%s\n", message);
 
 	pool<pair<IdString, int>> failed_brams;
 	dict<pair<int, int>, tuple<int, int, int>> best_rule_cache;
@@ -1090,11 +1103,11 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 					continue;
 				if (!match_properties.count(it.first))
 					log_error("Unknown property '%s' in match rule for bram type %s.\n",
-							it.first.c_str(), match.name.unescape());
+							it.first, match.name.unescape());
 				if (match_properties[it.first] >= it.second)
 					continue;
 				log("    Rule #%d for bram type %s (variant %d) rejected: requirement 'min %s %d' not met.\n",
-						i+1, bram.name.unescape(), bram.variant, it.first.c_str(), it.second);
+						i+1, bram.name.unescape(), bram.variant, it.first, it.second);
 				goto next_match_rule;
 			}
 
@@ -1103,11 +1116,11 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 					continue;
 				if (!match_properties.count(it.first))
 					log_error("Unknown property '%s' in match rule for bram type %s.\n",
-							it.first.c_str(), match.name.unescape());
+							it.first, match.name.unescape());
 				if (match_properties[it.first] <= it.second)
 					continue;
 				log("    Rule #%d for bram type %s (variant %d) rejected: requirement 'max %s %d' not met.\n",
-						i+1, bram.name.unescape(), bram.variant, it.first.c_str(), it.second);
+						i+1, bram.name.unescape(), bram.variant, it.first, it.second);
 				goto next_match_rule;
 			}
 
@@ -1117,8 +1130,8 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 					bool exists = std::get<0>(term);
 					IdString key = std::get<1>(term);
 					const Const &value = std::get<2>(term);
-					auto it = mem.attributes.find(key);
-					if (it == mem.attributes.end()) {
+					std::optional<Const> attr = export_attribute(&mem, key);
+					if (!attr) {
 						if (exists)
 							continue;
 						found = true;
@@ -1126,7 +1139,7 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 					}
 					else if (!exists)
 						continue;
-					if (rules.map_case(it->second) != value)
+					if (rules.map_case(*attr) != value)
 						continue;
 					found = true;
 					break;
@@ -1137,13 +1150,13 @@ void handle_memory(Mem &mem, const rules_t &rules, FfInitVals *initvals)
 					if (!exists)
 						ss << "!";
 					IdString key = std::get<1>(sums.front());
-					ss << key.unescape();
+					ss << PooledName(mem.module, key).unescape();
 					const Const &value = rules.map_case(std::get<2>(sums.front()));
 					if (exists && value != Const(1))
 						ss << "=\"" << value.decode_string() << "\"";
 
 					log("    Rule for bram type %s (variant %d) rejected: requirement 'attribute %s ...' not met.\n",
-							bram.name.unescape(), bram.variant, ss.str().c_str());
+							bram.name.unescape(), bram.variant, ss.str());
 					goto next_match_rule;
 				}
 			}
@@ -1313,7 +1326,7 @@ struct MemoryBramPass : public Pass {
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); argidx++) {
 			if (args[argidx] == "-rules" && argidx+1 < args.size()) {
-				rules.parse(args[++argidx]);
+				rules.parse(args[++argidx], design);
 				continue;
 			}
 			break;

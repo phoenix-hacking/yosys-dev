@@ -19,7 +19,7 @@
 
 
 // Currently supported SVA sequence and property syntax:
-// http://symbiyosys.readthedocs.io/en/latest/verific.html
+// https://yosyshq.readthedocs.io/projects/sby/en/latest/verific.html
 //
 // Next gen property syntax:
 //   basic_property
@@ -890,18 +890,18 @@ struct SvaFsm
 		log("      deterministic encoding:\n");
 		for (auto &it : dnodes)
 		{
-			log("        dnode {");
+			std::string message;
 			for (int i = 0; i < GetSize(it.first); i++)
-				log("%s%d", i ? "," : "", it.first[i]);
-			log("}:%s\n", GetSize(it.first) == 1 && it.first[0] == startNode ? " [start]" : "");
+				message += stringf("%s%d", i ? "," : "", it.first[i]);
+			log("        dnode {%s}:%s\n", message, GetSize(it.first) == 1 && it.first[0] == startNode ? " [start]" : "");
 
 			log("          ctrl %s\n", log_signal(it.second.ctrl));
 
 			for (auto &edge : it.second.edges) {
-				log("          edge %s -> {", log_signal(edge.second));
+				std::string message;
 				for (int i = 0; i < GetSize(edge.first); i++)
-					log("%s%d", i ? "," : "", edge.first[i]);
-				log("}\n");
+					message += stringf("%s%d", i ? "," : "", edge.first[i]);
+				log("          edge %s -> {%s}\n", log_signal(edge.second), message);
 			}
 
 			for (auto &value : it.second.accept)
@@ -1050,7 +1050,7 @@ struct VerificSvaImporter
 		}
 
 		parser_error(stringf("%sVerific SVA primitive %s (%s) is currently unsupported in this context",
-				msg.c_str(), inst->View()->Owner()->Name(), inst->Name()), inst->Linefile());
+				msg, inst->View()->Owner()->Name(), inst->Name()), inst->Linefile());
 	}
 
 	dict<Net*, bool> check_expression_cache;
@@ -1523,6 +1523,20 @@ struct VerificSvaImporter
 			fsm.getFirstAcceptReject(accept_p, reject_p);
 	}
 
+	void check_eventually(Instance *inst)
+	{
+		if (mode_cover || mode_trigger)
+			parser_error("Unsupported eventually cover", inst);
+
+		const char *sva_low_s = inst->GetAttValue("sva:low");
+		const char *sva_high_s = inst->GetAttValue("sva:high");
+		int sva_low = atoi(sva_low_s);
+		bool sva_inf = !strcmp(sva_high_s, "$");
+
+		if (sva_low != 0 || !sva_inf)
+			parser_error("Unsupported bounded eventually", inst);
+	}
+
 	bool eventually_property(Net *&net, SigBit &trig)
 	{
 		Instance *inst = net_to_ast_driver(net);
@@ -1540,8 +1554,7 @@ struct VerificSvaImporter
 
 		if (inst->Type() == PRIM_SVA_S_EVENTUALLY || inst->Type() == PRIM_SVA_EVENTUALLY)
 		{
-			if (mode_cover || mode_trigger)
-				parser_error(inst);
+			check_eventually(inst);
 
 			net = inst->GetInput();
 			clocking.cond_net = nullptr;
@@ -1563,8 +1576,7 @@ struct VerificSvaImporter
 			if (consequent_inst->Type() != PRIM_SVA_S_EVENTUALLY && consequent_inst->Type() != PRIM_SVA_EVENTUALLY)
 				return false;
 
-			if (mode_cover || mode_trigger)
-				parser_error(consequent_inst);
+			check_eventually(consequent_inst);
 
 			int node;
 
@@ -1745,7 +1757,7 @@ struct VerificSvaImporter
 			}
 		}
 
-		RTLIL::IdString root_name = module->uniquify(importer->mode_names || is_user_declared ? RTLIL::escape_id(root->Name()) : NEW_ID);
+		RTLIL::IdString root_name = module->uniquify(importer->mode_names || is_user_declared ? module->twines().add(RTLIL::escape_id(root->Name())) : module->twines().add(NEW_ID));
 
 		try
 		{
@@ -1801,7 +1813,7 @@ struct VerificSvaImporter
 					if (mode_assert) c = module->addLive(root_name, sig_a_q, sig_en_q);
 					if (mode_assume) c = module->addFair(root_name, sig_a_q, sig_en_q);
 
-					if (c) importer->import_attributes(c->attributes, root);
+					if (c) importer->import_attributes(c, root);
 
 					return;
 				}
@@ -1847,8 +1859,8 @@ struct VerificSvaImporter
 				if (mode_cover) c = module->addCover(root_name, sig_a_q, sig_en_q);
 
 				if (c) {
-					c->set_bool_attribute(ID(keep));
-					importer->import_attributes(c->attributes, root);
+					c->attributes.set_bool(ID(keep));
+					importer->import_attributes(c, root);
 				}
 			}
 		}
@@ -1878,8 +1890,8 @@ struct VerificSvaImporter
 				if (mode_cover) c = module->addCover(root_name, State::Sx, State::Sx);
 
 				if (c) {
-					importer->import_attributes(c->attributes, root);
-					c->set_bool_attribute(ID(unsupported_sva));
+					importer->import_attributes(c, root);
+					c->attributes.set_bool(ID(unsupported_sva));
 				}
 
 				importer->num_sva_continue++;

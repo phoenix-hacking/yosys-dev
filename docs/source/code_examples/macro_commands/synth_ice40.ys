@@ -1,7 +1,7 @@
 #start:The following commands are executed by this synthesis command:
 #end:blif:
 begin:
-    read_verilog -D ICE40_HX -lib -specify +/ice40/cells_sim.v
+    read_verilog -D ICE40_HX -lib -specify -DTIMING=1 +/ice40/cells_sim.v
     hierarchy -check -top <top>
     proc
 
@@ -13,8 +13,8 @@ flatten:
 
 coarse:
     opt_expr
-    opt_clean
     check
+    opt_clean
     opt -nodffe -nosdff
     fsm
     opt
@@ -26,6 +26,9 @@ coarse:
     opt_expr
     opt_clean
     memory_dff
+    alumacc -macc-only
+    maccmap -unmap
+    opt_clean
     wreduce t:$mul
     techmap
     select a:mul2dsp

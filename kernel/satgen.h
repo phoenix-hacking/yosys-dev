@@ -75,6 +75,7 @@ struct SatGen
 	bool ignore_div_by_zero;
 	bool model_undef;
 	bool def_formal = false;
+	bool model_barriers = false;
 
 	SatGen(ezSAT *ez, const SigMap *sigmap, std::string prefix = std::string()) :
 			ez(ez), sigmap(sigmap), prefix(prefix), ignore_div_by_zero(false), model_undef(false)
@@ -289,6 +290,9 @@ struct SatGen
 		log_assert(initstates.count(key) == 0 || initstates.at(key) == true);
 		initstates[key] = true;
 	}
+
+	int trailingRunLength(const std::vector<int> &vec);
+	std::vector<int> accumulateProduct(std::vector<int> acc, std::vector<int> a, std::vector<int> b, bool subtract);
 
 	bool importCell(RTLIL::Cell *cell, int timestep = -1);
 };

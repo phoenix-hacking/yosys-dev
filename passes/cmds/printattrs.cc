@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/log_help.h"
 
 USING_YOSYS_NAMESPACE
@@ -45,7 +46,7 @@ struct PrintAttrsPass : public Pass {
 		return stringf("%*s", indent, "");
 	}
 
-	static void log_const(RTLIL::IdString s, const RTLIL::Const &x, const unsigned int indent) {
+	static void log_const(PooledName s, const RTLIL::Const &x, const unsigned int indent) {
 		if (x.flags & RTLIL::CONST_FLAG_STRING)
 			log("%s(* %s=\"%s\" *)\n", get_indent_str(indent), s.unescape(), x.decode_string());
 		else if (x.flags == RTLIL::CONST_FLAG_NONE || x.flags == RTLIL::CONST_FLAG_SIGNED)
@@ -63,25 +64,25 @@ struct PrintAttrsPass : public Pass {
 		for (auto mod : design->selected_modules())
 		{
 			if (design->selected_whole_module(mod)) {
-				log("%s%s\n", get_indent_str(indent), mod->name.unescape());
+				log("%s%s\n", get_indent_str(indent), mod);
 				indent += 2;
-				for (auto &it : mod->attributes)
-					log_const(it.first, it.second, indent);
+				for (auto &[name, value] : export_attributes(mod))
+					log_const(PooledName(design, name), value, indent);
 			}
 
 			for (auto cell : mod->selected_cells()) {
-				log("%s%s\n", get_indent_str(indent), cell->name.unescape());
+				log("%s%s\n", get_indent_str(indent), cell);
 				indent += 2;
-				for (auto &it : cell->attributes)
-					log_const(it.first, it.second, indent);
+				for (auto &[name, value] : export_attributes(cell))
+					log_const(PooledName(design, name), value, indent);
 				indent -= 2;
 			}
 
 			for (auto wire : mod->selected_wires()) {
-				log("%s%s\n", get_indent_str(indent), wire->name.unescape());
+				log("%s%s\n", get_indent_str(indent), wire);
 				indent += 2;
-				for (auto &it : wire->attributes)
-					log_const(it.first, it.second, indent);
+				for (auto &[name, value] : export_attributes(wire))
+					log_const(PooledName(design, name), value, indent);
 				indent -= 2;
 			}
 

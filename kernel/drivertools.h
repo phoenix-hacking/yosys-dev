@@ -1237,7 +1237,7 @@ public:
 	void add(SigSpec const &a, SigSpec const &b);
 
 private:
-	void add_port(Cell *cell, IdString const &port, SigSpec const &b);
+	void add_port(Cell *cell, IdString port, SigSpec const &b);
 
 	// Only used a local variables in `orient_undirected`, always cleared, only
 	// stored to reduce allocations.
@@ -1255,15 +1255,13 @@ public:
 private:
 	bool keep_wire(Wire *wire) {
 		// TODO configurable
-		return wire->has_attribute(ID(keep));
+		return wire->attributes.has(ID(keep));
 	}
 };
 
 inline Hasher DriveBitWire::hash_into(Hasher h) const
 {
-	h.eat(wire->name);
-	h.eat(offset);
-	return h;
+	return SigBit(wire, offset).hash_into(h);
 }
 
 inline Hasher DriveBitPort::hash_into(Hasher h) const
@@ -1315,9 +1313,8 @@ inline Hasher DriveBit::hash_into(Hasher h) const
 
 inline Hasher DriveChunkWire::hash_into(Hasher h) const
 {
-	h.eat(wire->name);
+	h = SigBit(wire, offset).hash_into(h);
 	h.eat(width);
-	h.eat(offset);
 	return h;
 }
 

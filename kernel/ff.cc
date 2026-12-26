@@ -17,6 +17,7 @@
  *
  */
 
+#include "kernel/attributes/transfer.h"
 #include "kernel/ff.h"
 
 USING_YOSYS_NAMESPACE
@@ -37,13 +38,13 @@ void manufacture_info(InputType flop, OutputType& info, FfInitVals *initvals) {
 	if constexpr (have_cell) {
 		info.sig_q = cell->getPort(ID::Q);
 		info.width = GetSize(info.sig_q);
-		info.attributes = cell->attributes;
+		copy_attributes(&info, cell);
 		if (initvals)
 			info.val_init = (*initvals)(info.sig_q);
 	}
 
 
-	std::string type_str = type.str();
+	std::string type_str = ID::str(type);
 
 	if (type.in(ID($anyinit), ID($ff), ID($dff), ID($dffe), ID($dffsr), ID($dffsre), ID($adff), ID($adffe), ID($aldff), ID($aldffe), ID($sdff), ID($sdffe), ID($sdffce), ID($dlatch), ID($adlatch), ID($dlatchsr), ID($sr))) {
 		if (type.in(ID($anyinit), ID($ff))) {
@@ -334,7 +335,7 @@ FfData::FfData(FfInitVals *initvals, Cell *cell_) : FfData(cell_->module, initva
 }
 
 FfData FfData::slice(const std::vector<int> &bits) {
-	FfData res(module, initvals, NEW_ID);
+	FfData res(module, initvals, module->twines().add(NEW_ID));
 	res.sig_clk = sig_clk;
 	res.sig_ce = sig_ce;
 	res.sig_aload = sig_aload;
@@ -357,7 +358,8 @@ FfData FfData::slice(const std::vector<int> &bits) {
 	res.pol_srst = pol_srst;
 	res.pol_clr = pol_clr;
 	res.pol_set = pol_set;
-	res.attributes = attributes;
+	copy_attributes(&res, this);
+	slice_specialized_attributes(&res, this, bits);
 	std::optional<Const::Builder> arst_bits;
 	if (has_arst)
 		arst_bits.emplace(bits.size());
@@ -488,21 +490,21 @@ void FfData::aload_to_sr() {
 		pol_clr = false;
 		pol_set = true;
 		if (pol_aload) {
-			sig_clr = module->Mux(NEW_ID, Const(State::S1, width), sig_ad, sig_aload);
-			sig_set = module->Mux(NEW_ID, Const(State::S0, width), sig_ad, sig_aload);
+			sig_clr = module->Mux(NEW_ID, Const(State::S1, width), sig_ad, sig_aload, attributes.get_src());
+			sig_set = module->Mux(NEW_ID, Const(State::S0, width), sig_ad, sig_aload, attributes.get_src());
 		} else {
-			sig_clr = module->Mux(NEW_ID, sig_ad, Const(State::S1, width), sig_aload);
-			sig_set = module->Mux(NEW_ID, sig_ad, Const(State::S0, width), sig_aload);
+			sig_clr = module->Mux(NEW_ID, sig_ad, Const(State::S1, width), sig_aload, attributes.get_src());
+			sig_set = module->Mux(NEW_ID, sig_ad, Const(State::S0, width), sig_aload, attributes.get_src());
 		}
 	} else {
 		pol_clr = pol_aload;
 		pol_set = pol_aload;
 		if (pol_aload) {
-			sig_clr = module->AndnotGate(NEW_ID, sig_aload, sig_ad);
-			sig_set = module->AndGate(NEW_ID, sig_aload, sig_ad);
+			sig_clr = module->AndnotGate(NEW_ID, sig_aload, sig_ad, attributes.get_src());
+			sig_set = module->AndGate(NEW_ID, sig_aload, sig_ad, attributes.get_src());
 		} else {
-			sig_clr = module->OrGate(NEW_ID, sig_aload, sig_ad);
-			sig_set = module->OrnotGate(NEW_ID, sig_aload, sig_ad);
+			sig_clr = module->OrGate(NEW_ID, sig_aload, sig_ad, attributes.get_src());
+			sig_set = module->OrnotGate(NEW_ID, sig_aload, sig_ad, attributes.get_src());
 		}
 	}
 }
@@ -515,31 +517,31 @@ void FfData::convert_ce_over_srst(bool val) {
 		if (!is_fine) {
 			if (pol_ce) {
 				if (pol_srst) {
-					sig_ce = module->Or(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->Or(NEW_ID, sig_ce, sig_srst, false, attributes.get_src());
 				} else {
-					SigSpec tmp = module->Not(NEW_ID, sig_srst);
-					sig_ce = module->Or(NEW_ID, sig_ce, tmp);
+					SigSpec tmp = module->Not(NEW_ID, sig_srst, false, attributes.get_src());
+					sig_ce = module->Or(NEW_ID, sig_ce, tmp, false, attributes.get_src());
 				}
 			} else {
 				if (pol_srst) {
-					SigSpec tmp = module->Not(NEW_ID, sig_srst);
-					sig_ce = module->And(NEW_ID, sig_ce, tmp);
+					SigSpec tmp = module->Not(NEW_ID, sig_srst, false, attributes.get_src());
+					sig_ce = module->And(NEW_ID, sig_ce, tmp, false, attributes.get_src());
 				} else {
-					sig_ce = module->And(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->And(NEW_ID, sig_ce, sig_srst, false, attributes.get_src());
 				}
 			}
 		} else {
 			if (pol_ce) {
 				if (pol_srst) {
-					sig_ce = module->OrGate(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->OrGate(NEW_ID, sig_ce, sig_srst, attributes.get_src());
 				} else {
-					sig_ce = module->OrnotGate(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->OrnotGate(NEW_ID, sig_ce, sig_srst, attributes.get_src());
 				}
 			} else {
 				if (pol_srst) {
-					sig_ce = module->AndnotGate(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->AndnotGate(NEW_ID, sig_ce, sig_srst, attributes.get_src());
 				} else {
-					sig_ce = module->AndGate(NEW_ID, sig_ce, sig_srst);
+					sig_ce = module->AndGate(NEW_ID, sig_ce, sig_srst, attributes.get_src());
 				}
 			}
 		}
@@ -548,31 +550,31 @@ void FfData::convert_ce_over_srst(bool val) {
 		if (!is_fine) {
 			if (pol_srst) {
 				if (pol_ce) {
-					sig_srst = cell->module->And(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->And(NEW_ID, sig_srst, sig_ce, false, attributes.get_src());
 				} else {
-					SigSpec tmp = module->Not(NEW_ID, sig_ce);
-					sig_srst = cell->module->And(NEW_ID, sig_srst, tmp);
+					SigSpec tmp = module->Not(NEW_ID, sig_ce, false, attributes.get_src());
+					sig_srst = cell->module->And(NEW_ID, sig_srst, tmp, false, attributes.get_src());
 				}
 			} else {
 				if (pol_ce) {
-					SigSpec tmp = module->Not(NEW_ID, sig_ce);
-					sig_srst = cell->module->Or(NEW_ID, sig_srst, tmp);
+					SigSpec tmp = module->Not(NEW_ID, sig_ce, false, attributes.get_src());
+					sig_srst = cell->module->Or(NEW_ID, sig_srst, tmp, false, attributes.get_src());
 				} else {
-					sig_srst = cell->module->Or(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->Or(NEW_ID, sig_srst, sig_ce, false, attributes.get_src());
 				}
 			}
 		} else {
 			if (pol_srst) {
 				if (pol_ce) {
-					sig_srst = cell->module->AndGate(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->AndGate(NEW_ID, sig_srst, sig_ce, attributes.get_src());
 				} else {
-					sig_srst = cell->module->AndnotGate(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->AndnotGate(NEW_ID, sig_srst, sig_ce, attributes.get_src());
 				}
 			} else {
 				if (pol_ce) {
-					sig_srst = cell->module->OrnotGate(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->OrnotGate(NEW_ID, sig_srst, sig_ce, attributes.get_src());
 				} else {
-					sig_srst = cell->module->OrGate(NEW_ID, sig_srst, sig_ce);
+					sig_srst = cell->module->OrGate(NEW_ID, sig_srst, sig_ce, attributes.get_src());
 				}
 			}
 		}
@@ -589,14 +591,14 @@ void FfData::unmap_ce() {
 
 	if (!is_fine) {
 		if (pol_ce)
-			sig_d = module->Mux(NEW_ID, sig_q, sig_d, sig_ce);
+			sig_d = module->Mux(NEW_ID, sig_q, sig_d, sig_ce, attributes.get_src());
 		else
-			sig_d = module->Mux(NEW_ID, sig_d, sig_q, sig_ce);
+			sig_d = module->Mux(NEW_ID, sig_d, sig_q, sig_ce, attributes.get_src());
 	} else {
 		if (pol_ce)
-			sig_d = module->MuxGate(NEW_ID, sig_q, sig_d, sig_ce);
+			sig_d = module->MuxGate(NEW_ID, sig_q, sig_d, sig_ce, attributes.get_src());
 		else
-			sig_d = module->MuxGate(NEW_ID, sig_d, sig_q, sig_ce);
+			sig_d = module->MuxGate(NEW_ID, sig_d, sig_q, sig_ce, attributes.get_src());
 	}
 	has_ce = false;
 }
@@ -609,31 +611,32 @@ void FfData::unmap_srst() {
 
 	if (!is_fine) {
 		if (pol_srst)
-			sig_d = module->Mux(NEW_ID, sig_d, val_srst, sig_srst);
+			sig_d = module->Mux(NEW_ID, sig_d, val_srst, sig_srst, attributes.get_src());
 		else
-			sig_d = module->Mux(NEW_ID, val_srst, sig_d, sig_srst);
+			sig_d = module->Mux(NEW_ID, val_srst, sig_d, sig_srst, attributes.get_src());
 	} else {
 		if (pol_srst)
-			sig_d = module->MuxGate(NEW_ID, sig_d, val_srst[0], sig_srst);
+			sig_d = module->MuxGate(NEW_ID, sig_d, val_srst[0], sig_srst, attributes.get_src());
 		else
-			sig_d = module->MuxGate(NEW_ID, val_srst[0], sig_d, sig_srst);
+			sig_d = module->MuxGate(NEW_ID, val_srst[0], sig_d, sig_srst, attributes.get_src());
 	}
 	has_srst = false;
+}
+
+bool FfData::emits_const_driver() const {
+	return !has_aload && !has_clk && !has_gclk && !has_sr && !has_arst;
 }
 
 Cell *FfData::emit() {
 	remove();
 	if (!width)
 		return nullptr;
+	if (emits_const_driver()) {
+		module->connect(sig_q, val_init);
+		return nullptr;
+	}
 	if (!has_aload && !has_clk && !has_gclk && !has_sr) {
-		if (has_arst) {
-			// Convert this case to a D latch.
-			arst_to_aload();
-		} else {
-			// No control inputs left.  Turn into a const driver.
-			module->connect(sig_q, val_init);
-			return nullptr;
-		}
+		arst_to_aload();
 	}
 	if (initvals && !is_anyinit)
 		initvals->set_init(sig_q, val_init);
@@ -746,7 +749,7 @@ Cell *FfData::emit() {
 			}
 		}
 	}
-	cell->attributes = attributes;
+	copy_attributes(cell, this);
 	return cell;
 }
 
@@ -792,7 +795,7 @@ void FfData::flip_bits(const pool<int> &bits) {
 	Wire *new_q = module->addWire(NEW_ID, width);
 
 	if (has_sr && cell) {
-		log_warning("Flipping D/Q/init and inserting priority fixup to legalize %s.%s [%s].\n", module->name.unescape(), cell->name.unescape(), cell->type.unescape());
+		log_warning("Flipping D/Q/init and inserting priority fixup to legalize %s.%s [%s].\n", module, cell, cell->type.unescape());
 	}
 
 	if (is_fine) {

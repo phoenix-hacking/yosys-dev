@@ -18,6 +18,7 @@
  */
 
 #include "kernel/yosys.h"
+#include "kernel/attributes/transfer.h"
 #include "kernel/log_help.h"
 #include "kernel/consteval.h"
 #include "qbfsat.h"
@@ -47,11 +48,11 @@ pool<std::string> validate_design_and_get_inputs(RTLIL::Module *module, bool ass
 			found_1bit_output = true;
 	}
 	for (auto cell : module->cells()) {
-		if (cell->type == "$allconst")
+		if (cell->type == ID($allconst))
 			found_input = true;
-		if (cell->type == "$anyconst")
+		if (cell->type == ID($anyconst))
 			found_hole = true;
-		if (cell->type.in("$assert", "$assume"))
+		if (cell->type.in(ID($assert), ID($assume)))
 			found_assert_assume = true;
 	}
 	if (!found_input)
@@ -75,7 +76,7 @@ void specialize_from_file(RTLIL::Module *module, const std::string &file) {
 
 	for (auto cell : module->cells())
 		if (cell->type == "$anyconst")
-			anyconst_loc_to_cell[cell->get_strpool_attribute(ID::src)] = cell;
+			anyconst_loc_to_cell[src_location_strings(cell)] = cell;
 
 	std::ifstream fin(file.c_str());
 	if (!fin)
@@ -132,7 +133,7 @@ void specialize(RTLIL::Module *module, const QbfSolutionType &sol, bool quiet = 
 	pool<RTLIL::Cell *> anyconsts_to_remove;
 	for (auto cell : module->cells())
 		if (cell->type == "$anyconst")
-			if (hole_loc_idx_to_sigbit.find(std::make_pair(cell->get_strpool_attribute(ID::src), 0)) != hole_loc_idx_to_sigbit.end())
+			if (hole_loc_idx_to_sigbit.find(std::make_pair(src_location_strings(cell), 0)) != hole_loc_idx_to_sigbit.end())
 				anyconsts_to_remove.insert(cell);
 	for (auto cell : anyconsts_to_remove)
 		module->remove(cell);
@@ -163,10 +164,10 @@ void allconstify_inputs(RTLIL::Module *module, const pool<std::string> &input_wi
 		RTLIL::Wire *input = module->wire(n);
 		log_assert(input != nullptr);
 
-		RTLIL::Cell *allconst = module->addCell("$allconst$" + n, "$allconst");
+		RTLIL::Cell *allconst = module->addCell("$allconst$" + n, ID($allconst));
 		allconst->setParam(ID(WIDTH), input->width);
 		allconst->setPort(ID::Y, input);
-		allconst->set_src_attribute(input->get_src_attribute());
+		copy_specialized_attributes(allconst, input);
 		input->port_input = false;
 		log("Replaced input %s with $allconst cell.\n", n);
 	}
@@ -182,15 +183,15 @@ void assume_miter_outputs(RTLIL::Module *module, bool assume_neg) {
 	if (wires_to_assume.size() == 0)
 		return;
 	else {
-		log("Adding $assume cell for output(s): ");
+		std::string message = "Adding $assume cell for output(s): ";
 		for (auto w : wires_to_assume)
-			log("\"%s\" ", w->name);
-		log("\n");
+			message += stringf("\"%s\" ", w->name);
+		log("%s\n", message);
 	}
 
 	if (assume_neg) {
 		for (unsigned int i = 0; i < wires_to_assume.size(); ++i) {
-			RTLIL::SigSpec n_wire = module->LogicNot(wires_to_assume[i]->name.str() + "__n__qbfsat", wires_to_assume[i], false, wires_to_assume[i]->get_src_attribute());
+			RTLIL::SigSpec n_wire = module->LogicNot(wires_to_assume[i]->name.str() + "__n__qbfsat", wires_to_assume[i], false, wires_to_assume[i]->attributes.get_src());
 			wires_to_assume[i] = n_wire.as_wire();
 		}
 	}
@@ -200,7 +201,7 @@ void assume_miter_outputs(RTLIL::Module *module, bool assume_neg) {
 		for (auto j = 0; j + 1 < GetSize(wires_to_assume); j += 2) {
 			std::stringstream strstr; strstr << i << "_" << j;
 			RTLIL::Wire *and_wire = module->addWire("\\_qbfsat_and_" + strstr.str(), 1);
-			module->addLogicAnd("$_qbfsat_and_" + strstr.str(), wires_to_assume[j], wires_to_assume[j+1], and_wire, false, wires_to_assume[j]->get_src_attribute());
+			module->addLogicAnd("$_qbfsat_and_" + strstr.str(), wires_to_assume[j], wires_to_assume[j+1], and_wire, false, wires_to_assume[j]->attributes.get_src());
 			buf.push_back(and_wire);
 		}
 		if (wires_to_assume.size() % 2 == 1)
@@ -218,10 +219,10 @@ QbfSolutionType call_qbf_solver(RTLIL::Module *mod, const QbfSolveOptions &opt, 
 	const std::string yosys_smtbmc_exe = proc_self_dirname() + "yosys-smtbmc";
 	const std::string smtbmc_warning = "z3: WARNING:";
 	const std::string smtbmc_cmd = stringf("\"%s\" -s %s %s -t 1 -g --binary %s %s/problem%d.smt2 2>&1",
-			yosys_smtbmc_exe.c_str(), opt.get_solver_name().c_str(),
+			yosys_smtbmc_exe, opt.get_solver_name(),
 			(opt.timeout != 0? stringf("--timeout %d", opt.timeout) : ""),
-			(opt.dump_final_smt2? "--dump-smt2 " + opt.dump_final_smt2_file : "").c_str(),
-			tempdir_name.c_str(), iter_num);
+			(opt.dump_final_smt2? "--dump-smt2 " + opt.dump_final_smt2_file : ""),
+			tempdir_name, iter_num);
 
 	std::string smt2_command = "write_smt2 -stbv -wires ";
 	for (auto &solver_opt : opt.solver_options)
@@ -255,8 +256,8 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 	const std::string tempdir_name = make_temp_dir(get_base_tmpdir() + "/yosys-qbfsat-XXXXXX");
 	RTLIL::Module *module = mod;
 	RTLIL::Design *design = module->design;
-	std::string module_name = module->name.str();
-	RTLIL::IdString wire_to_optimize_name = "";
+	IdString module_name = module->name;
+	RTLIL::IdString wire_to_optimize_name;
 	bool maximize = false;
 	log_assert(module->design != nullptr);
 
@@ -270,14 +271,14 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 
 	//Find the wire to be optimized, if any:
 	for (auto wire : module->wires()) {
-		if (wire->get_bool_attribute("\\maximize") || wire->get_bool_attribute("\\minimize")) {
+		if (wire->attributes.get_bool(ID::maximize) || wire->attributes.get_bool(ID::minimize)) {
 			wire_to_optimize_name = wire->name;
-			maximize = wire->get_bool_attribute("\\maximize");
+			maximize = wire->attributes.get_bool(ID::maximize);
 			if (opt.nooptimize) {
 				if (maximize)
-					wire->set_bool_attribute("\\maximize", false);
+					wire->attributes.set_bool(ID::maximize, false);
 				else
-					wire->set_bool_attribute("\\minimize", false);
+					wire->attributes.set_bool(ID::minimize, false);
 			}
 		}
 	}
@@ -292,7 +293,7 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 		Pass::call(module->design, "opt");
 	}
 
-	if (opt.nobisection || opt.nooptimize || wire_to_optimize_name == "") {
+	if (opt.nobisection || opt.nooptimize || wire_to_optimize_name == IdString::Null) {
 		ret = call_qbf_solver(module, opt, tempdir_name, false, 0);
 	} else {
 		//Do the iterated bisection method:
@@ -301,9 +302,9 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 		unsigned int failure = 0;
 		unsigned int cur_thresh = 0;
 
-		log_assert(wire_to_optimize_name != "");
+		log_assert(wire_to_optimize_name != IdString::Null);
 		log_assert(module->wire(wire_to_optimize_name) != nullptr);
-		log("%s wire \"%s\".\n", (maximize? "Maximizing" : "Minimizing"), wire_to_optimize_name);
+		log("%s wire \"%s\".\n", (maximize? "Maximizing" : "Minimizing"), design->twines().str(wire_to_optimize_name));
 
 		//If maximizing, grow until we get a failure.  Then bisect success and failure.
 		while (failure == 0 || difference(success, failure) > 1) {
@@ -315,8 +316,8 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 				RTLIL::SigSpec comparator = maximize? module->Ge(NEW_ID, module->wire(wire_to_optimize_name), RTLIL::Const(cur_thresh), false)
 				                                    : module->Le(NEW_ID, module->wire(wire_to_optimize_name), RTLIL::Const(cur_thresh), false);
 
-				module->addAssume(wire_to_optimize_name.str() + "__threshold", comparator, RTLIL::Const(1, 1));
-				log("Trying to solve with %s %s %d.\n", wire_to_optimize_name, (maximize? ">=" : "<="), cur_thresh);
+				module->addAssume(design->twines().str(wire_to_optimize_name) + "__threshold", comparator, RTLIL::Const(1, 1));
+				log("Trying to solve with %s %s %d.\n", design->twines().str(wire_to_optimize_name), (maximize? ">=" : "<="), cur_thresh);
 			}
 
 			ret = call_qbf_solver(module, opt, tempdir_name, false, iter_num);
@@ -328,16 +329,17 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 				specialize(module, ret, true);
 
 				RTLIL::SigSpec wire, value, undef;
-				RTLIL::SigSpec::parse_sel(wire, design, module, wire_to_optimize_name.str());
+				RTLIL::SigSpec::parse_sel(wire, design, module, design->twines().str(wire_to_optimize_name));
 
 				ConstEval ce(module);
+				ce.model_barriers = true;
 				value = wire;
 				if (!ce.eval(value, undef))
 					log_cmd_error("Failed to evaluate signal %s: Missing value for %s.\n", log_signal(wire), log_signal(undef));
 				log_assert(value.is_fully_const());
 				success = value.as_const().as_int();
 				best_soln = ret;
-				log("Problem is satisfiable with %s = %d.\n", wire_to_optimize_name, success);
+				log("Problem is satisfiable with %s = %d.\n", design->twines().str(wire_to_optimize_name), success);
 				Pass::call(design, "design -pop");
 				module = design->module(module_name);
 
@@ -355,7 +357,7 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 					break;
 				}
 				else
-					log("Problem is NOT satisfiable with %s %s %d.\n", wire_to_optimize_name, (maximize? ">=" : "<="), failure);
+					log("Problem is NOT satisfiable with %s %s %d.\n", design->twines().str(wire_to_optimize_name), (maximize? ">=" : "<="), failure);
 			}
 
 			iter_num++;
@@ -367,7 +369,7 @@ QbfSolutionType qbf_solve(RTLIL::Module *mod, const QbfSolveOptions &opt) {
 				cur_thresh = (success + failure) / 2; //bisection
 		}
 		if (success != 0 || failure != 0) {
-			log("Wire %s is %s at %d.\n", wire_to_optimize_name, (maximize? "maximized" : "minimized"), success);
+			log("Wire %s is %s at %d.\n", design->twines().str(wire_to_optimize_name), (maximize? "maximized" : "minimized"), success);
 			ret = best_soln;
 		}
 	}
@@ -606,7 +608,7 @@ struct QbfSatPass : public Pass {
 		log_push();
 		if (!opt.specialize_from_file) {
 			//Save the design to restore after modiyfing the current module.
-			std::string module_name = module->name.str();
+			IdString module_name = module->name;
 
 			QbfSolutionType ret = qbf_solve(module, opt);
 			module = design->module(module_name);

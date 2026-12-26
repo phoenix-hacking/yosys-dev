@@ -101,10 +101,10 @@ struct QlDspSimdPass : public Pass {
 		};
 
 		// Source DSP cell type (SISD)
-		static const IdString m_SisdDspType = ID(dsp_t1_10x9x32);
+		static const IdString m_SisdDspType = ID::dsp_t1_10x9x32;
 
 		// Target DSP cell types for the SIMD mode
-		static const IdString m_SimdDspType = ID(QL_DSP2);
+		static const IdString m_SimdDspType = ID::QL_DSP2;
 
 		// Parse args
 		extra_args(a_Args, 1, a_Design);
@@ -156,7 +156,7 @@ struct QlDspSimdPass : public Pass {
 					// Check if the target cell is known (important to know
 					// its port widths)
 					if (!simd->known())
-						log_error(" The target cell type '%s' is not known!", simd);
+						log_error(" The target cell type '%s' is not known!\n", simd);
 
 					// Connect common ports
 					for (const auto &it : m_DspCfgPorts)
@@ -197,8 +197,9 @@ struct QlDspSimdPass : public Pass {
 					// MODE_BITS parameter
 					Const mode_bits;
 					for (const auto &it : m_DspParams) {
-						auto val_a = dsp_a->getParam(it);
-						auto val_b = dsp_b->getParam(it);
+						IdString param = module->twines().add("\\" + it);
+						auto val_a = dsp_a->getParam(param);
+						auto val_b = dsp_b->getParam(param);
 
 						mode_bits.append(val_a);
 						mode_bits.append(val_b);
@@ -212,9 +213,9 @@ struct QlDspSimdPass : public Pass {
 
 					// Handle the "is_inferred" attribute. If one of the fragments
 					// is not inferred mark the whole DSP as not inferred
-					bool is_inferred_a = dsp_a->get_bool_attribute(ID(is_inferred));
-					bool is_inferred_b = dsp_b->get_bool_attribute(ID(is_inferred));
-					simd->set_bool_attribute(ID(is_inferred), is_inferred_a && is_inferred_b);
+					bool is_inferred_a = dsp_a->attributes.get_bool(ID(is_inferred));
+					bool is_inferred_b = dsp_b->attributes.get_bool(ID(is_inferred));
+					simd->attributes.set_bool(ID(is_inferred), is_inferred_a && is_inferred_b);
 
 					// Mark DSP parts for removal
 					cellsToRemove.push_back(dsp_a);

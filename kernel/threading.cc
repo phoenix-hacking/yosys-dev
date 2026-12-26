@@ -35,9 +35,9 @@ void DeferredLogs::flush()
 {
 	for (auto &m : logs)
 		if (m.error)
-			YOSYS_NAMESPACE_PREFIX log_error("%s", m.text.c_str());
+			YOSYS_NAMESPACE_PREFIX log_error("%s", m.text);
 		else
-			YOSYS_NAMESPACE_PREFIX log("%s", m.text.c_str());
+			YOSYS_NAMESPACE_PREFIX log("%s", m.text);
 }
 
 int ThreadPool::pool_size(int reserved_cores, int max_worker_threads)
@@ -102,6 +102,9 @@ ParallelDispatchThreadPool::ParallelDispatchThreadPool(int pool_size)
 		: num_worker_threads_(0)
 #endif
 {
+#ifndef YOSYS_ENABLE_THREADS
+	(void)pool_size;
+#endif
 	main_to_workers_signal.resize(num_worker_threads_, 0);
 	// Don't start the threads until we've constructed all our data members.
 	thread_pool = std::make_unique<ThreadPool>(num_worker_threads_, [this](int thread_num){
@@ -148,6 +151,7 @@ void ParallelDispatchThreadPool::run_worker(int thread_num)
 	}
 	signal_worker_done();
 #else
+	(void)thread_num;
 	(void)current_work;
 #endif
 }

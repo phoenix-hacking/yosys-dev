@@ -78,7 +78,7 @@ std::vector<std::string> ModuleHdlnameIndex::scope_sources(Cursor cursor)
 		result.push_back(scopeinfo_get_attribute(cell, ScopeinfoAttrs::Cell, ID::src).decode_string());
 	}
 
-	result.push_back(module->get_src_attribute());
+	result.push_back(src_string(module));
 
 	std::reverse(result.begin(), result.end());
 
@@ -100,16 +100,17 @@ static const char *attr_prefix(ScopeinfoAttrs attrs)
 bool scopeinfo_has_attribute(const RTLIL::Cell *scopeinfo, ScopeinfoAttrs attrs, RTLIL::IdString id)
 {
 	log_assert(scopeinfo->type == ID($scopeinfo));
-	return scopeinfo->has_attribute(attr_prefix(attrs) + id.unescape());
+	TwinePool &twines = scopeinfo->twines();
+	IdString key = twines.find(attr_prefix(attrs) + twines.unescaped_str(id));
+	return scopeinfo->attributes.has(key);
 }
 
 RTLIL::Const scopeinfo_get_attribute(const RTLIL::Cell *scopeinfo, ScopeinfoAttrs attrs, RTLIL::IdString id)
 {
 	log_assert(scopeinfo->type == ID($scopeinfo));
-	auto found = scopeinfo->attributes.find(attr_prefix(attrs) + id.unescape());
-	if (found == scopeinfo->attributes.end())
-		return RTLIL::Const();
-	return found->second;
+	TwinePool &twines = scopeinfo->twines();
+	IdString key = twines.find(attr_prefix(attrs) + twines.unescaped_str(id));
+	return export_attribute(scopeinfo, key).value_or(RTLIL::Const());
 }
 
 dict<RTLIL::IdString, RTLIL::Const> scopeinfo_attributes(const RTLIL::Cell *scopeinfo, ScopeinfoAttrs attrs)
@@ -117,11 +118,15 @@ dict<RTLIL::IdString, RTLIL::Const> scopeinfo_attributes(const RTLIL::Cell *scop
 	dict<RTLIL::IdString, RTLIL::Const> attributes;
 
 	const char *prefix = attr_prefix(attrs);
-	int prefix_len = strlen(prefix);
+	size_t prefix_len = strlen(prefix);
+	TwinePool &twines = scopeinfo->twines();
 
-	for (auto const &entry : scopeinfo->attributes)
-		if (entry.first.begins_with(prefix))
-			attributes.emplace(RTLIL::escape_id(entry.first.c_str() + prefix_len), entry.second);
+	for (auto const &entry : plain_attribute_dict(scopeinfo->attributes)) {
+		std::string name = twines.str(entry.first);
+		if (name.compare(0, prefix_len, prefix) != 0)
+			continue;
+		attributes.emplace(twines.add(RTLIL::escape_id(name.substr(prefix_len))), entry.second);
+	}
 
 	return attributes;
 }

@@ -17,8 +17,8 @@
  *
  */
 
+#include "kernel/attributes/transfer.h"
 #include "kernel/register.h"
-#include "kernel/celltypes.h"
 #include "kernel/log.h"
 #include "kernel/sigtools.h"
 #include <stdlib.h>
@@ -30,7 +30,6 @@ PRIVATE_NAMESPACE_BEGIN
 
 struct SubmodWorker
 {
-	CellTypes ct;
 	RTLIL::Design *design;
 	RTLIL::Module *module;
 	SigMap sigmap;
@@ -53,7 +52,7 @@ struct SubmodWorker
 		bool is_int_used, is_ext_driven, is_ext_used;
 		wire_flags_t(RTLIL::Wire* wire) : new_wire(nullptr), is_int_driven(State::S0, GetSize(wire)), is_int_used(false), is_ext_driven(false), is_ext_used(false) { }
 	};
-	std::map<RTLIL::Wire*, wire_flags_t> wire_flags;
+	dict<RTLIL::Wire*, wire_flags_t> wire_flags;
 	bool flag_found_something;
 
 	void flag_wire(RTLIL::Wire *wire, bool create, bool set_int_used, bool set_ext_driven, bool set_ext_used)
@@ -91,9 +90,9 @@ struct SubmodWorker
 
 		wire_flags.clear();
 		for (RTLIL::Cell *cell : submod.cells) {
-			if (ct.cell_known(cell->type)) {
+			if (cell->known()) {
 				for (auto &conn : cell->connections())
-					flag_signal(conn.second, true, ct.cell_output(cell->type, conn.first), ct.cell_input(cell->type, conn.first), false, false);
+					flag_signal(conn.second, true, cell->output(conn.first), cell->input(conn.first), false, false);
 			} else {
 				log_warning("Port directions for cell %s (%s) are unknown. Assuming inout for all ports.\n", cell->name, cell->type);
 				for (auto &conn : cell->connections())
@@ -103,9 +102,9 @@ struct SubmodWorker
 		for (auto cell : module->cells()) {
 			if (submod.cells.count(cell) > 0)
 				continue;
-			if (ct.cell_known(cell->type)) {
+			if (cell->known()) {
 				for (auto &conn : cell->connections())
-					flag_signal(conn.second, false, false, false, ct.cell_output(cell->type, conn.first), ct.cell_input(cell->type, conn.first));
+					flag_signal(conn.second, false, false, false, cell->output(conn.first), cell->input(conn.first));
 			} else {
 				flag_found_something = false;
 				for (auto &conn : cell->connections())
@@ -115,12 +114,10 @@ struct SubmodWorker
 			}
 		}
 
-		RTLIL::Module *new_mod = new RTLIL::Module;
-		new_mod->name = submod.full_name;
-		design->add(new_mod);
+		RTLIL::Module *new_mod = design->addModule(submod.full_name);
 		int auto_name_counter = 1;
 
-		std::set<RTLIL::IdString> all_wire_names;
+		std::set<std::string> all_wire_names;
 		for (auto &it : wire_flags) {
 			all_wire_names.insert(it.first->name);
 		}
@@ -154,9 +151,9 @@ struct SubmodWorker
 			if (!flags.is_int_driven.is_fully_zero() && flags.is_ext_driven)
 				new_wire_port_input = true, new_wire_port_output = true;
 
-			std::string new_wire_name = wire->name.str();
+			std::string new_wire_name;
 			if (new_wire_port_input || new_wire_port_output) {
-				if (new_wire_name[0] == '$')
+				if (!wire->name.isPublic())
 					while (1) {
 						std::string next_wire_name = stringf("%s\\n%d", hidden_mode ? "$submod" : "", auto_name_counter++);
 						if (all_wire_names.count(next_wire_name) == 0) {
@@ -166,14 +163,15 @@ struct SubmodWorker
 						}
 					}
 				else if (hidden_mode)
-					new_wire_name = stringf("$submod%s", new_wire_name);
+					new_wire_name = stringf("$submod%s", wire->name.str());
 			}
 
-			RTLIL::Wire *new_wire = new_mod->addWire(new_wire_name, wire->width);
+			IdString new_wire_ref = new_wire_name.empty() ? IdString(wire->name) : IdString(design->twines().add(new_wire_name));
+			RTLIL::Wire *new_wire = new_mod->addWire(new_wire_ref, wire->width);
 			new_wire->port_input = new_wire_port_input;
 			new_wire->port_output = new_wire_port_output;
 			new_wire->start_offset = wire->start_offset;
-			new_wire->attributes = wire->attributes;
+			copy_attributes(new_wire, wire);
 			if (!flags.is_int_driven.is_fully_zero()) {
 				new_wire->attributes.erase(ID::init);
 				auto sig = sigmap(wire);
@@ -182,11 +180,11 @@ struct SubmodWorker
 						continue;
 					if (!sig[i].wire)
 						continue;
-					auto it = sig[i].wire->attributes.find(ID::init);
-					if (it != sig[i].wire->attributes.end()) {
-						auto jt = new_wire->attributes.insert(std::make_pair(ID::init, Const(State::Sx, GetSize(sig)))).first;
-						jt->second.set(i, it->second[sig[i].offset]);
-						it->second.set(sig[i].offset, State::Sx);
+					if (sig[i].wire->attributes.has(ID::init)) {
+						Const &init = sig[i].wire->attributes.at(ID::init);
+						auto jt = new_wire->attributes.emplace(ID::init, Const(State::Sx, GetSize(sig))).first;
+						jt->second.set(i, init[sig[i].offset]);
+						init.set(sig[i].offset, State::Sx);
 					}
 				}
 			}
@@ -204,7 +202,6 @@ struct SubmodWorker
 		}
 
 		new_mod->fixup_ports();
-		ct.setup_module(new_mod);
 
 		for (RTLIL::Cell *cell : submod.cells) {
 			RTLIL::Cell *new_cell = new_mod->addCell(cell->name, cell);
@@ -221,7 +218,8 @@ struct SubmodWorker
 		submod.cells.clear();
 
 		if (!copy_mode) {
-			RTLIL::Cell *new_cell = module->addCell(submod.full_name, submod.full_name);
+			IdString submod_type = design->twines().add(submod.full_name);
+		RTLIL::Cell *new_cell = module->addCell(submod.full_name, submod_type);
 			for (auto &it : wire_flags)
 			{
 				RTLIL::SigSpec old_sig = sigmap(it.first);
@@ -259,13 +257,6 @@ struct SubmodWorker
 			return;
 		}
 
-		ct.setup_internals();
-		ct.setup_internals_anyinit();
-		ct.setup_internals_mem();
-		ct.setup_stdcells();
-		ct.setup_stdcells_mem();
-		ct.setup_design(design);
-
 		for (auto port : module->ports) {
 			auto wire = module->wire(port);
 			if (wire->port_output)
@@ -279,7 +270,7 @@ struct SubmodWorker
 
 			for (auto cell : module->cells())
 			{
-				if (cell->attributes.count(ID::submod) == 0 || cell->attributes[ID::submod].size() == 0) {
+				if (!cell->attributes.has(ID::submod) || cell->attributes[ID::submod].size() == 0) {
 					cell->attributes.erase(ID::submod);
 					continue;
 				}
@@ -289,9 +280,10 @@ struct SubmodWorker
 
 				if (submodules.count(submod_str) == 0) {
 					submodules[submod_str].name = submod_str;
-					submodules[submod_str].full_name = module->name.str() + "_" + submod_str;
-					while (design->module(submodules[submod_str].full_name) != nullptr ||
-							module->count_id(submodules[submod_str].full_name) != 0)
+					std::string module_name_str(module->name.str());
+					submodules[submod_str].full_name = module_name_str + "_" + submod_str;
+					while (design->module(design->twines().add(submodules[submod_str].full_name)) != nullptr ||
+							module->count_id(design->twines().add(submodules[submod_str].full_name)) != 0)
 						submodules[submod_str].full_name += "_";
 				}
 
@@ -389,10 +381,12 @@ struct SubmodPass : public Pass {
 			bool did_something = true;
 			while (did_something) {
 				did_something = false;
-				std::vector<RTLIL::IdString> queued_modules;
-				for (auto mod : design->modules())
-					if (handled_modules.count(mod->name) == 0 && design->selected_whole_module(mod->name))
-						queued_modules.push_back(mod->name);
+				std::vector<IdString> queued_modules;
+				for (auto mod : design->modules()) {
+					IdString mod_name = mod->name;
+					if (handled_modules.count(mod_name) == 0 && design->selected_whole_module(mod))
+						queued_modules.push_back(mod_name);
+				}
 				for (auto &modname : queued_modules)
 					if (design->module(modname) != nullptr) {
 						SubmodWorker worker(design, design->module(modname), copy_mode, hidden_mode);

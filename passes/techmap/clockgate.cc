@@ -8,11 +8,11 @@ USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
 struct ClockGateCell {
-	IdString name;
-	IdString ce_pin;
-	IdString clk_in_pin;
-	IdString clk_out_pin;
-	std::vector<IdString> tie_lo_pins;
+	std::string name;
+	std::string ce_pin;
+	std::string clk_in_pin;
+	std::string clk_out_pin;
+	std::vector<std::string> tie_lo_pins;
 };
 
 ClockGateCell icg_from_arg(std::string& name, std::string& str) {
@@ -21,13 +21,13 @@ ClockGateCell icg_from_arg(std::string& name, std::string& str) {
 	char delimiter = ':';
 	size_t pos1 = str.find(delimiter);
 	if (pos1 == std::string::npos)
-		log_cmd_error("Not enough ports in descriptor string");
+		log_cmd_error("Not enough ports in descriptor string\n");
 	size_t pos2 = str.find(delimiter, pos1 + 1);
 	if (pos2 == std::string::npos)
-		log_cmd_error("Not enough ports in descriptor string");
+		log_cmd_error("Not enough ports in descriptor string\n");
 	size_t pos3 = str.find(delimiter, pos2 + 1);
 	if (pos3 != std::string::npos)
-		log_cmd_error("Too many ports in descriptor string");
+		log_cmd_error("Too many ports in descriptor string\n");
 
 	std::string ce = str.substr(0, pos1);
 	c.ce_pin = RTLIL::escape_id(ce);
@@ -96,21 +96,21 @@ static std::pair<std::optional<ClockGateCell>, std::optional<ClockGateCell>>
 			if (pin->find("clock_gate_clock_pin")) {
 				if (!icg_interface.clk_in_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_clock_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.clk_in_pin = RTLIL::escape_id(pin->args[0]);
 			} else if (pin->find("clock_gate_out_pin")) {
 				if (!icg_interface.clk_out_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_out_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.clk_out_pin = RTLIL::escape_id(pin->args[0]);
 			} else if (pin->find("clock_gate_enable_pin")) {
 				if (!icg_interface.ce_pin.empty()) {
 					log_warning("Malformed liberty file - multiple clock_gate_enable_pin in cell %s\n",
-						cell_name.c_str());
+						cell_name);
 					continue;
 				} else
 					icg_interface.ce_pin = RTLIL::escape_id(pin->args[0]);
@@ -122,24 +122,24 @@ static std::pair<std::optional<ClockGateCell>, std::optional<ClockGateCell>>
 					continue;
 
 				log_warning("Malformed liberty file - extra pin %s in cell %s\n",
-					pin->args[0].c_str(), cell_name.c_str());
+					pin->args[0], cell_name);
 				continue;
 			}
 		}
 
 		if (icg_interface.clk_in_pin.empty()) {
-			log_warning("Malformed liberty file - missing clock_gate_clock_pin in cell %s",
-				cell_name.c_str());
+			log_warning("Malformed liberty file - missing clock_gate_clock_pin in cell %s\n",
+				cell_name);
 			continue;
 		}
 		if (icg_interface.clk_out_pin.empty()) {
-			log_warning("Malformed liberty file - missing clock_gate_out_pin in cell %s",
-				cell_name.c_str());
+			log_warning("Malformed liberty file - missing clock_gate_out_pin in cell %s\n",
+				cell_name);
 			continue;
 		}
 		if (icg_interface.ce_pin.empty()) {
-			log_warning("Malformed liberty file - missing clock_gate_enable_pin in cell %s",
-				cell_name.c_str());
+			log_warning("Malformed liberty file - missing clock_gate_enable_pin in cell %s\n",
+				cell_name);
 			continue;
 		}
 
@@ -234,8 +234,12 @@ struct ClockgatePass : public Pass {
 		SigBit ce_bit;
 		bool pol_clk;
 		bool pol_ce;
+		// This field contains the reset signal and polarity
+		// If no synchronous reset is needed to independently open this register's clock gate, it stays empty
+		std::optional<std::pair<SigBit, bool>> gate_srst = std::nullopt;
+
 		[[nodiscard]] Hasher hash_into(Hasher h) const {
-			auto t = std::make_tuple(clk_bit, ce_bit, pol_clk, pol_ce);
+			auto t = std::make_tuple(clk_bit, ce_bit, pol_clk, pol_ce, gate_srst);
 			h.eat(t);
 			return h;
 		}
@@ -243,7 +247,8 @@ struct ClockgatePass : public Pass {
 			return (clk_bit == other.clk_bit) &&
 			       (ce_bit == other.ce_bit) &&
 			       (pol_clk == other.pol_clk) &&
-			       (pol_ce == other.pol_ce);
+			       (pol_ce == other.pol_ce) &&
+			       (gate_srst == other.gate_srst);
 		}
 	};
 
@@ -252,12 +257,18 @@ struct ClockgatePass : public Pass {
 		int net_size;
 		// After ICG generation, we have new gated CLK signals
 		Wire* new_net;
+		// This pointer points to one of the FFs in the group (to use its description to generate the ICG's enable logic)
+		Cell* representative = nullptr;
 	};
 
 	ClkNetInfo clk_info_from_ff(FfData& ff) {
 		SigBit clk = ff.sig_clk[0];
 		SigBit ce = ff.sig_ce[0];
 		ClkNetInfo info{clk, ce, ff.pol_clk, ff.pol_ce};
+		// If reset independently requires an edge, record the reset signal and polarity in the key
+		if (ff.has_srst && !ff.ce_over_srst) {
+			info.gate_srst = std::make_pair(ff.sig_srst[0], ff.pol_srst);
+		}
 		return info;
 	}
 
@@ -308,7 +319,7 @@ struct ClockgatePass : public Pass {
 			LibertyMergedCells merged;
 			for (auto path : liberty_files) {
 				std::istream* f = uncompressed(path);
-				LibertyParser p(*f, path);
+				LibertyParser p(*f, path, liberty_synth_filter);
 				merged.merge(p);
 				delete f;
 			}
@@ -337,8 +348,6 @@ struct ClockgatePass : public Pass {
 				FfData ff(nullptr, cell);
 				// It would be odd to get constants, but we better handle it
 				if (ff.has_ce) {
-					if (ff.has_srst && !ff.ce_over_srst)
-						continue;
 					if (!ff.sig_clk.is_bit() || !ff.sig_ce.is_bit())
 						continue;
 					if (!ff.sig_clk[0].is_wire() || !ff.sig_ce[0].is_wire())
@@ -347,10 +356,12 @@ struct ClockgatePass : public Pass {
 					ce_ffs.insert(cell);
 
 					ClkNetInfo info = clk_info_from_ff(ff);
-					auto it = clk_nets.find(info);
-					if (it == clk_nets.end())
-						clk_nets[info] = GClkNetInfo();
-					clk_nets[info].net_size++;
+					auto& group = clk_nets[info];
+					// The first FF we see in this group will become the representative
+					if (group.representative == nullptr) {
+						group.representative = cell;
+					}
+					group.net_size++;
 				}
 			}
 
@@ -371,19 +382,25 @@ struct ClockgatePass : public Pass {
 				if (!matching_icg_desc)
 					continue;
 
-				Cell* icg = module->addCell(NEW_ID, matching_icg_desc->name);
-				icg->setPort(matching_icg_desc->ce_pin, clk.ce_bit);
+				log_assert(gclk.representative != nullptr);
+				FfData gate_ff(nullptr, gclk.representative);
+				// Convert the temporary FF to an enable-priority representation
+				gate_ff.convert_ce_over_srst(true);
+				SigBit gate_enable = gate_ff.sig_ce[0];
+				// Fix CE polarity if needed
+				if (!gate_ff.pol_ce) {
+					gate_enable = module->NotGate(NEW_ID, gate_enable);
+				}
+				auto& twines = module->twines();
+				Cell* icg = module->addCell(NEW_ID, twines.add(matching_icg_desc->name));
+				// Connect the effective active high enable request to the ICG's enable port
+				icg->setPort(matching_icg_desc->ce_pin, gate_enable);
 				icg->setPort(matching_icg_desc->clk_in_pin, clk.clk_bit);
 				gclk.new_net = module->addWire(NEW_ID);
 				icg->setPort(matching_icg_desc->clk_out_pin, gclk.new_net);
 				// Tie low DFT ports like scan chain enable
 				for (auto port : matching_icg_desc->tie_lo_pins)
 					icg->setPort(port, Const(0, 1));
-				// Fix CE polarity if needed
-				if (!clk.pol_ce) {
-					SigBit ce_fixed_pol = module->NotGate(NEW_ID, clk.ce_bit);
-					icg->setPort(matching_icg_desc->ce_pin, ce_fixed_pol);
-				}
 			}
 
 			for (auto cell : ce_ffs) {

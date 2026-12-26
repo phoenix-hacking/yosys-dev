@@ -18,6 +18,7 @@
  *
  */
 
+#include "kernel/attributes/transfer.h"
 #include "kernel/log.h"
 #include "kernel/register.h"
 #include "kernel/rtlil.h"
@@ -115,11 +116,11 @@ bool mergeable(RTLIL::Cell *a, RTLIL::Cell *b)
 	if (mergeable_type_map.empty()) {
 		mergeable_type_map.insert({ID($sub), ID($add)});
 	}
-	auto a_type = a->type;
+	IdString a_type = a->type;
 	if (mergeable_type_map.count(a_type))
 		a_type = mergeable_type_map.at(a_type);
 
-	auto b_type = b->type;
+	IdString b_type = b->type;
 	if (mergeable_type_map.count(b_type))
 		b_type = mergeable_type_map.at(b_type);
 
@@ -134,7 +135,7 @@ RTLIL::IdString decode_port_semantics(RTLIL::Cell *cell, RTLIL::IdString port_na
 	if (cell->type.in(ID($_ANDNOT_), ID($_ORNOT_)))
 		return port_name;
 
-	return "";
+	return RTLIL::IdString::Null;
 }
 
 RTLIL::SigSpec decode_port_sign(RTLIL::Cell *cell, RTLIL::IdString port_name) {
@@ -152,8 +153,9 @@ bool decode_port_signed(RTLIL::Cell *cell, RTLIL::IdString port_name)
 	if (cell->type.in(BITWISE_OPS, LOGICAL_OPS))
 		return false;
 
-	if (cell->hasParam(port_name.str() + "_SIGNED"))
-		return cell->getParam(port_name.str() + "_SIGNED").as_bool();
+	RTLIL::IdString param_name = port_name == ID::A ? ID::A_SIGNED : ID::B_SIGNED;
+	if (cell->hasParam(param_name))
+		return cell->getParam(param_name).as_bool();
 
 	return false;
 }
@@ -193,11 +195,15 @@ void merge_operators(RTLIL::Module *module, RTLIL::Cell *mux, const std::vector<
 	if (std::any_of(muxed_operands.begin(), muxed_operands.end(), [&](ExtSigSpec &op) { return op.sign != muxed_operands[0].sign; }))
 		max_width = std::max(max_width, shared_op->getParam(ID::Y_WIDTH).as_int());
 
-	for (auto &operand : muxed_operands) {
+	for (int i = 0; i < GetSize(muxed_operands); i++) {
+		auto &operand = muxed_operands[i];
 		operand.sig.extend_u0(max_width, operand.is_signed);
 		if (operand.sign != muxed_operands[0].sign)
-			operand = ExtSigSpec(module->Neg(NEW_ID, operand.sig, operand.is_signed));
+			operand = ExtSigSpec(module->Neg(NEW_ID, operand.sig, operand.is_signed, ports[i].op->attributes.get_src()));
 	}
+
+	for (const auto &p : ports)
+		absorb_attributes(shared_op, p.op);
 
 	for (const auto& p : ports) {
 		auto op = p.op;
@@ -241,9 +247,9 @@ void merge_operators(RTLIL::Module *module, RTLIL::Cell *mux, const std::vector<
 
 	SigSpec mux_to_oper;
 	if (GetSize(shared_pmux_s) == 1) {
-		mux_to_oper = module->Mux(NEW_ID, shared_pmux_a, shared_pmux_b, shared_pmux_s);
+		mux_to_oper = module->Mux(NEW_ID, shared_pmux_a, shared_pmux_b, shared_pmux_s, mux->attributes.get_src());
 	} else {
-		mux_to_oper = module->Pmux(NEW_ID, shared_pmux_a, shared_pmux_b, shared_pmux_s);
+		mux_to_oper = module->Pmux(NEW_ID, shared_pmux_a, shared_pmux_b, shared_pmux_s, mux->attributes.get_src());
 	}
 
 	if (shared_op->type.in(ID($alu))) {

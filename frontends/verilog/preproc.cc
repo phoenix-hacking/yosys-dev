@@ -303,7 +303,7 @@ struct arg_map_t
 			else
 				log_error("Cannot expand macro `%s by giving only %d argument%s "
 				          "(argument %d has no default).\n",
-				          macro_name.c_str(), GetSize(arg_vals),
+				          macro_name, GetSize(arg_vals),
 				          (GetSize(arg_vals) == 1 ? "" : "s"), i + 1);
 
 			assert(val);
@@ -382,7 +382,7 @@ void define_map_t::log() const
 		const std::string &name = it.first;
 		const define_body_t &body = *it.second;
 		Yosys::log("`define %s%s %s\n",
-		           name.c_str(), body.has_args ? "()" : "", body.body.c_str());
+		           name, body.has_args ? "()" : "", body.body);
 	}
 }
 
@@ -402,21 +402,31 @@ static void input_file(std::istream &f, std::string filename)
 	input_buffer.insert(it, "\n`file_pop\n");
 }
 
+static bool is_blank_token(const std::string &tok)
+{
+	return tok.empty() || tok[0] == ' ' || tok[0] == '\t' || tok.compare(0, 2, "/*") == 0;
+}
+
 // Read tokens to get one argument (either a macro argument at a callsite or a default argument in a
 // macro definition). Writes the argument to dest. Returns true if we finished with ')' (the end of
 // the argument list); false if we finished with ','.
 static bool read_argument(std::string &dest)
 {
-	skip_spaces();
 	std::vector<char> openers;
+	bool pending_space = false;
 	for (;;) {
 		std::string tok = next_token(true);
+		if (is_blank_token(tok)) {
+			pending_space = !dest.empty();
+			continue;
+		}
+		if (openers.empty() && (tok == ")" || tok == ","))
+			return tok == ")";
+		if (pending_space)
+			dest += ' ';
+		pending_space = false;
+
 		if (tok == ")") {
-			if (openers.empty()) {
-				while (dest.size() && (dest.back() == ' ' || dest.back() == '\t'))
-					dest = dest.substr(0, dest.size() - 1);
-				return true;
-			}
 			if (openers.back() != '(')
 				log_error("Mismatched brackets in macro argument: %c and %c.\n",
 				          openers.back(), tok[0]);
@@ -444,10 +454,6 @@ static bool read_argument(std::string &dest)
 			openers.pop_back();
 			dest += tok;
 			continue;
-		}
-
-		if (tok == "," && openers.empty()) {
-			return false;
 		}
 
 		if (tok == "(" || tok == "[" || tok == "{")
@@ -512,7 +518,7 @@ static bool try_expand_macro(define_map_t &defines, macro_arg_stack_t &macro_arg
 				tok = buf;
 			}
 			log_error("Expected to find '(' to begin macro arguments for '%s', but instead found '%s'\n",
-				name.c_str(), tok.c_str());
+				name, tok);
 		}
 		std::vector<std::string> args;
 		bool done = false;
@@ -629,7 +635,7 @@ read_define_args()
 			}
 			log_error("Trailing contents after identifier in macro argument `%s': "
 				  "expected '=', ',' or ')'.\n",
-				  arg_name.c_str());
+				  arg_name);
 
 		default:
 			// The only FSM states are 0-2 and we dealt with 2 at the start of the loop.
@@ -741,7 +747,7 @@ read_define(const std::string &filename,
 		defines_map.add(name, value, (state == 2) ? &args : nullptr);
 		global_defines_cache.add(name, value, (state == 2) ? &args : nullptr);
 	} else {
-		log_file_error(filename, 0, "Invalid name for macro definition: >>%s<<.\n", name);
+		log_file_error(LogSourceLocation(filename), "Invalid name for macro definition: >>%s<<.\n", name);
 	}
 }
 

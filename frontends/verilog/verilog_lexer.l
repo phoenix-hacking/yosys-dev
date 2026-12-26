@@ -162,7 +162,7 @@ static bool is_hex_dig(char c, int *val, parser::location_type loc)
 		*val = c - 'A' + 0xA;
 		return true;
 	} else if (c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?') {
-		log_file_warning(*loc.begin.filename, loc.begin.line, "'%c' not a valid digit in hex escape sequence.\n", c);
+		log_file_warning(loc.to_loc(), "'%c' not a valid digit in hex escape sequence.\n", c);
 		*val = 0; // not semantically valid in hex escape...
 		return true; // ...but still processed as part of hex token
 	}
@@ -176,7 +176,7 @@ static bool is_oct_dig(char c, int *val, parser::location_type loc)
 		*val = c - '0';
 		return true;
 	} else if (c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?') {
-		log_file_warning(*loc.begin.filename, loc.begin.line, "'%c' not a valid digit in octal escape sequence.\n", c);
+		log_file_warning(loc.to_loc(), "'%c' not a valid digit in octal escape sequence.\n", c);
 		*val = 0; // not semantically valid in octal escape...
 		return true; // ...but still processed as part of octal token
 	}
@@ -196,7 +196,7 @@ static parser::symbol_type process_str(char *str, int len, bool triple, parser::
 			if (in + 1 < str + len && (in[1] ^ *in) == ('\n' ^ '\r'))
 				in++;
 			if (!triple)
-				log_file_warning(*loc.begin.filename, loc.begin.line, "Multi-line string literals should be triple-quoted or escaped.\n");
+				log_file_warning(loc.to_loc(), "Multi-line string literals should be triple-quoted or escaped.\n");
 			*out++ = '\n';
 			break;
 		case '\\':
@@ -233,7 +233,7 @@ static parser::symbol_type process_str(char *str, int len, bool triple, parser::
 					}
 					out++;
 				} else
-					log_file_warning(*loc.begin.filename, loc.begin.line, "ignoring invalid hex escape.\n");
+					log_file_warning(loc.to_loc(), "ignoring invalid hex escape.\n");
 				break;
 			case '\\':
 				*out++ = '\\';
@@ -256,7 +256,7 @@ static parser::symbol_type process_str(char *str, int len, bool triple, parser::
 						in++;
 						if (in + 1 < str + len && is_oct_dig(in[1], &val, loc)) {
 							if (*out >= 040)
-								log_file_warning(*loc.begin.filename, loc.begin.line, "octal escape exceeds \\377\n");
+								log_file_warning(loc.to_loc(), "octal escape exceeds \\377\n");
 							*out = *out * 010 + val;
 							in++;
 						}
@@ -421,7 +421,6 @@ TIME_SCALE_SUFFIX [munpf]?s
 "const"      { if (mode->formal) return parser::make_TOK_CONST(out_loc); SV_KEYWORD(parser::make_TOK_CONST(out_loc)); }
 "checker"    { if (mode->formal) return parser::make_TOK_CHECKER(out_loc); SV_KEYWORD(parser::make_TOK_CHECKER(out_loc)); }
 "endchecker" { if (mode->formal) return parser::make_TOK_ENDCHECKER(out_loc); SV_KEYWORD(parser::make_TOK_ENDCHECKER(out_loc)); }
-"bind"       { if (mode->formal) return parser::make_TOK_BIND(out_loc); SV_KEYWORD(parser::make_TOK_BIND(out_loc)); }
 "final"      { SV_KEYWORD(parser::make_TOK_FINAL(out_loc)); }
 "logic"      { SV_KEYWORD(parser::make_TOK_LOGIC(out_loc)); }
 "var"        { SV_KEYWORD(parser::make_TOK_VAR(out_loc)); }
@@ -556,17 +555,13 @@ supply1 { return parser::make_TOK_SUPPLY1(out_loc); }
 }
 
 "/*"[ \t]*(synopsys|synthesis)[ \t]*translate_off[ \t]*"*/" {
-	static bool printed_warning = false;
-	if (!printed_warning) {
-		log_warning(
-			"Encountered `translate_off' comment! Such legacy hot "
-			"comments are supported by Yosys, but are not part of "
-			"any formal language specification. Using a portable "
-			"and standards-compliant construct such as `ifdef is "
-			"recommended!\n"
-		);
-		printed_warning = true;
-	}
+	log_warning_once("verilog_translate_off",
+		"Encountered `translate_off' comment! Such legacy hot "
+		"comments are supported by Yosys, but are not part of "
+		"any formal language specification. Using a portable "
+		"and standards-compliant construct such as `ifdef is "
+		"recommended!\n"
+	);
 	BEGIN(SYNOPSYS_TRANSLATE_OFF);
 }
 <SYNOPSYS_TRANSLATE_OFF>.    /* ignore synopsys translate_off body */
@@ -577,31 +572,23 @@ supply1 { return parser::make_TOK_SUPPLY1(out_loc); }
 	BEGIN(SYNOPSYS_FLAGS);
 }
 <SYNOPSYS_FLAGS>full_case {
-	static bool printed_warning = false;
-	if (!printed_warning) {
-		log_warning(
-			"Encountered `full_case' comment! Such legacy hot "
-			"comments are supported by Yosys, but are not part of "
-			"any formal language specification. Using the Verilog "
-			"`full_case' attribute or the SystemVerilog `unique' "
-			"or `unique0' keywords is recommended!\n"
-		);
-		printed_warning = true;
-	}
+	log_warning_once("verilog_full_case",
+		"Encountered `full_case' comment! Such legacy hot "
+		"comments are supported by Yosys, but are not part of "
+		"any formal language specification. Using the Verilog "
+		"`full_case' attribute or the SystemVerilog `unique' "
+		"or `unique0' keywords is recommended!\n"
+	);
 	return parser::make_TOK_SYNOPSYS_FULL_CASE(out_loc);
 }
 <SYNOPSYS_FLAGS>parallel_case {
-	static bool printed_warning = false;
-	if (!printed_warning) {
-		log_warning(
-			"Encountered `parallel_case' comment! Such legacy hot "
-			"comments are supported by Yosys, but are not part of "
-			"any formal language specification. Using the Verilog "
-			"`parallel_case' attribute or the SystemVerilog "
-			"`unique' or `priority' keywords is recommended!\n"
-		);
-		printed_warning = true;
-	}
+	log_warning_once("verilog_parallel_case",
+		"Encountered `parallel_case' comment! Such legacy hot "
+		"comments are supported by Yosys, but are not part of "
+		"any formal language specification. Using the Verilog "
+		"`parallel_case' attribute or the SystemVerilog "
+		"`unique' or `priority' keywords is recommended!\n"
+	);
 	return parser::make_TOK_SYNOPSYS_PARALLEL_CASE(out_loc);
 }
 <SYNOPSYS_FLAGS>. /* ignore everything else */

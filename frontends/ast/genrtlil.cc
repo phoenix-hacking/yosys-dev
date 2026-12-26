@@ -26,12 +26,12 @@
  *
  */
 
+#include "kernel/attributes/import_export.h"
 #include "kernel/log.h"
+#include "kernel/twine.h"
 #include "kernel/utils.h"
-#include "kernel/binding.h"
 #include "libs/sha1/sha1.h"
 #include "ast.h"
-#include "ast_binding.h"
 
 #include <sstream>
 #include <stdarg.h>
@@ -42,23 +42,29 @@ YOSYS_NAMESPACE_BEGIN
 using namespace AST;
 using namespace AST_INTERNAL;
 
+static void import_ast_attributes(RTLIL::AttrObject *obj, const AstNode *node)
+{
+	for (auto &attr : node->attributes) {
+		if (attr.second->type != AST_CONSTANT)
+			node->input_error("Attribute `%s' with non-constant value!\n", attr_name_str(attr.first));
+		import_attribute({current_module, obj}, attr.first, attr.second->asAttrConst());
+	}
+}
+
 // helper function for creating RTLIL code for unary operations
 static RTLIL::SigSpec uniop2rtlil(AstNode *that, IdString type, int result_width, const RTLIL::SigSpec &arg, bool gen_attributes = true)
 {
-	IdString name = stringf("%s$%s:%d$%d", type, RTLIL::encode_filename(*that->location.begin.filename), that->location.begin.line, autoidx++);
+	IdString name = intern_src_name(current_module->design, that->location,
+			current_module->twines().str(type), ast_autoidx());
 	RTLIL::Cell *cell = current_module->addCell(name, type);
-	set_src_attr(cell, that);
+	set_src(cell, that);
 
-	RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_Y", result_width);
-	set_src_attr(wire, that);
+	RTLIL::Wire *wire = current_module->addWire(TwineSpec::Suffix{cell->name, "_Y"}, result_width);
+	set_src(wire, that);
 	wire->is_signed = that->is_signed;
 
 	if (gen_attributes)
-		for (auto &attr : that->attributes) {
-			if (attr.second->type != AST_CONSTANT)
-				that->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-			cell->attributes[attr.first] = attr.second->asAttrConst();
-		}
+		import_ast_attributes(cell, that);
 
 	cell->parameters[ID::A_SIGNED] = RTLIL::Const(that->children[0]->is_signed);
 	cell->parameters[ID::A_WIDTH] = RTLIL::Const(arg.size());
@@ -77,20 +83,16 @@ static void widthExtend(AstNode *that, RTLIL::SigSpec &sig, int width, bool is_s
 		return;
 	}
 
-	IdString name = stringf("$extend$%s:%d$%d", RTLIL::encode_filename(*that->location.begin.filename), that->location.begin.line, autoidx++);
+	IdString name = intern_src_name(current_module->design, that->location, "$extend", ast_autoidx());
 	RTLIL::Cell *cell = current_module->addCell(name, ID($pos));
-	set_src_attr(cell, that);
+	set_src(cell, that);
 
 	RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_Y", width);
-	set_src_attr(wire, that);
+	set_src(wire, that);
 	wire->is_signed = that->is_signed;
 
 	if (that != nullptr)
-		for (auto &attr : that->attributes) {
-			if (attr.second->type != AST_CONSTANT)
-				that->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-			cell->attributes[attr.first] = attr.second->asAttrConst();
-		}
+		import_ast_attributes(cell, that);
 
 	cell->parameters[ID::A_SIGNED] = RTLIL::Const(is_signed);
 	cell->parameters[ID::A_WIDTH] = RTLIL::Const(sig.size());
@@ -104,19 +106,16 @@ static void widthExtend(AstNode *that, RTLIL::SigSpec &sig, int width, bool is_s
 // helper function for creating RTLIL code for binary operations
 static RTLIL::SigSpec binop2rtlil(AstNode *that, IdString type, int result_width, const RTLIL::SigSpec &left, const RTLIL::SigSpec &right)
 {
-	IdString name = stringf("%s$%s:%d$%d", type, RTLIL::encode_filename(*that->location.begin.filename), that->location.begin.line, autoidx++);
+	IdString name = intern_src_name(current_module->design, that->location,
+			current_module->twines().str(type), ast_autoidx());
 	RTLIL::Cell *cell = current_module->addCell(name, type);
-	set_src_attr(cell, that);
+	set_src(cell, that);
 
-	RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_Y", result_width);
-	set_src_attr(wire, that);
+	RTLIL::Wire *wire = current_module->addWire(TwineSpec::Suffix{cell->name, "_Y"}, result_width);
+	set_src(wire, that);
 	wire->is_signed = that->is_signed;
 
-	for (auto &attr : that->attributes) {
-		if (attr.second->type != AST_CONSTANT)
-			that->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-		cell->attributes[attr.first] = attr.second->asAttrConst();
-	}
+	import_ast_attributes(cell, that);
 
 	cell->parameters[ID::A_SIGNED] = RTLIL::Const(that->children[0]->is_signed);
 	cell->parameters[ID::B_SIGNED] = RTLIL::Const(that->children[1]->is_signed);
@@ -137,21 +136,16 @@ static RTLIL::SigSpec mux2rtlil(AstNode *that, const RTLIL::SigSpec &cond, const
 {
 	log_assert(cond.size() == 1);
 
-	std::stringstream sstr;
-	sstr << "$ternary$" << RTLIL::encode_filename(*that->location.begin.filename) << ":" << that->location.begin.line << "$" << (autoidx++);
+	IdString name = intern_src_name(current_module->design, that->location, "$ternary", ast_autoidx());
 
-	RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($mux));
-	set_src_attr(cell, that);
+	RTLIL::Cell *cell = current_module->addCell(name, ID($mux));
+	set_src(cell, that);
 
 	RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_Y", left.size());
-	set_src_attr(wire, that);
+	set_src(wire, that);
 	wire->is_signed = that->is_signed;
 
-	for (auto &attr : that->attributes) {
-		if (attr.second->type != AST_CONSTANT)
-			that->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-		cell->attributes[attr.first] = attr.second->asAttrConst();
-	}
+	import_ast_attributes(cell, that);
 
 	cell->parameters[ID::WIDTH] = RTLIL::Const(left.size());
 
@@ -163,16 +157,16 @@ static RTLIL::SigSpec mux2rtlil(AstNode *that, const RTLIL::SigSpec &cond, const
 	return wire;
 }
 
-static void check_unique_id(RTLIL::Module *module, RTLIL::IdString id,
+static void check_unique_id(RTLIL::Module *module, IdString id,
 		const AstNode *node, const char *to_add_kind)
 {
 	auto already_exists = [&](const RTLIL::AttrObject *existing, const char *existing_kind) {
-		std::string src = existing->get_string_attribute(ID::src);
+		std::string src = src_string({module, &existing->attributes});
 		std::string location_str = "earlier";
 		if (!src.empty())
 			location_str = "at " + src;
 		node->input_error("Cannot add %s `%s' because a %s with the same name was already created %s!\n",
-						  to_add_kind, id.c_str(), existing_kind, location_str.c_str());
+						  to_add_kind, module->twines().str(id), existing_kind, location_str.c_str());
 	};
 
 	if (const RTLIL::Wire *wire = module->wire(id))
@@ -185,10 +179,17 @@ static void check_unique_id(RTLIL::Module *module, RTLIL::IdString id,
 		already_exists(module->memories.at(id), "memory");
 }
 
+static void check_unique_id(RTLIL::Module *module, const std::string &id,
+		const AstNode *node, const char *to_add_kind)
+{
+	check_unique_id(module, intern_hier_name(module->design, id), node, to_add_kind);
+}
+
 // helper class for rewriting simple lookahead references in AST always blocks
 struct AST_INTERNAL::LookaheadRewriter
 {
-	dict<IdString, pair<AstNode*, AstNode*>> lookaheadids;
+	dict<std::string, pair<AstNode*, AstNode*>> lookaheadids;
+	pool<RTLIL::Wire *> wires;
 
 	void collect_lookaheadids(AstNode *node)
 	{
@@ -199,12 +200,13 @@ struct AST_INTERNAL::LookaheadRewriter
 				for (auto& c : node->id2ast->children)
 					wire->children.push_back(c->clone());
 				wire->fixup_hierarchy_flags();
-				wire->str = stringf("$lookahead%s$%d", node->str, autoidx++);
+				wire->str = stringf("$lookahead%s$%d", node->str, ast_autoidx());
 				wire->set_attribute(ID::nosync, AstNode::mkconst_int(node->location, 1, false));
 				wire->is_logic = true;
 				while (wire->simplify(true, 1, -1, false)) { }
 				lookaheadids[node->str] = make_pair(node->id2ast, wire.get());
 				wire->genRTLIL();
+				wires.insert(current_module->wire(intern_hier_name(current_module->design, wire->str)));
 				current_ast_mod->children.push_back(std::move(wire));
 			}
 		}
@@ -213,51 +215,20 @@ struct AST_INTERNAL::LookaheadRewriter
 			collect_lookaheadids(child.get());
 	}
 
-	bool has_lookaheadids(AstNode *node)
-	{
-		if (node->type == AST_IDENTIFIER && lookaheadids.count(node->str) != 0)
-			return true;
-
-		for (auto& child : node->children)
-			if (has_lookaheadids(child.get()))
-				return true;
-
-		return false;
-	}
-
-	bool has_nonlookaheadids(AstNode *node)
-	{
-		if (node->type == AST_IDENTIFIER && lookaheadids.count(node->str) == 0)
-			return true;
-
-		for (auto& child : node->children)
-			if (has_nonlookaheadids(child.get()))
-				return true;
-
-		return false;
-	}
-
 	void rewrite_lookaheadids(AstNode *node, bool lhs = false)
 	{
-		if (node->type == AST_ASSIGN_LE)
-		{
-			if (has_lookaheadids(node->children[0].get()))
-			{
-				if (has_nonlookaheadids(node->children[0].get()))
-					log_error("incompatible mix of lookahead and non-lookahead IDs in LHS expression.\n");
-
-				rewrite_lookaheadids(node->children[0].get(), true);
-				node->type = AST_ASSIGN_EQ;
-			}
-
-			rewrite_lookaheadids(node->children[1].get(), lhs);
+		if (node->type == AST_ASSIGN_LE) {
+			rewrite_lookaheadids(node->children[0].get(), true);
+			rewrite_lookaheadids(node->children[1].get());
 			return;
 		}
 
-		if (node->type == AST_IDENTIFIER && (node->lookahead || lhs)) {
-			AstNode *newwire = lookaheadids.at(node->str).second;
-			node->str = newwire->str;
-			node->id2ast = newwire;
+		if (node->type == AST_IDENTIFIER) {
+			if (node->lookahead || (lhs && lookaheadids.count(node->str))) {
+				AstNode *newwire = lookaheadids.at(node->str).second;
+				node->str = newwire->str;
+				node->id2ast = newwire;
+			}
 			lhs = false;
 		}
 
@@ -281,6 +252,8 @@ struct AST_INTERNAL::LookaheadRewriter
 		log_assert(block != nullptr);
 
 		collect_lookaheadids(block);
+		if (lookaheadids.empty())
+			return;
 		rewrite_lookaheadids(block);
 
 		for (auto it : lookaheadids)
@@ -315,6 +288,7 @@ struct AST_INTERNAL::ProcessGenerator
 	RTLIL::SigSpec initSyncSignals;
 	RTLIL::Process *proc;
 	RTLIL::SigSpec outputSignals;
+	pool<RTLIL::Wire *> lookahead_wires;
 
 	// This always points to the RTLIL::CaseRule being filled at the moment
 	RTLIL::CaseRule *current_case;
@@ -337,7 +311,7 @@ struct AST_INTERNAL::ProcessGenerator
 	std::map<RTLIL::Wire*, int> new_temp_count;
 
 	// Buffer for generating the init action
-	RTLIL::SigSpec init_lvalue, init_rvalue;
+	std::vector<RTLIL::SyncAction> init_actions;
 
 	// The most recently assigned $print or $check cell \PRIORITY.
 	int last_effect_priority;
@@ -349,20 +323,17 @@ struct AST_INTERNAL::ProcessGenerator
 	{
 		// rewrite lookahead references
 		LookaheadRewriter la_rewriter(always.get());
+		lookahead_wires = std::move(la_rewriter.wires);
 
 		// generate process and simple root case
-		proc = current_module->addProcess(stringf("$proc$%s:%d$%d", RTLIL::encode_filename(*always->location.begin.filename), always->location.begin.line, autoidx++));
-		set_src_attr(proc, always.get());
-		for (auto &attr : always->attributes) {
-			if (attr.second->type != AST_CONSTANT)
-				always->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-			proc->attributes[attr.first] = attr.second->asAttrConst();
-		}
+		proc = current_module->addProcess(intern_src_name(current_module->design, always->location, "$proc", ast_autoidx()));
+		set_src(proc, always.get());
+		import_ast_attributes(proc, always.get());
 		current_case = &proc->root_case;
 
 		// create initial temporary signal for all output registers
 		RTLIL::SigSpec subst_lvalue_from, subst_lvalue_to;
-		collect_lvalues(subst_lvalue_from, always.get(), true, true);
+		collect_lvalues(subst_lvalue_from, always.get(), true);
 		subst_lvalue_to = new_temp_signal(subst_lvalue_from);
 		subst_lvalue_map = subst_lvalue_from.to_sigbit_map(subst_lvalue_to);
 
@@ -385,7 +356,7 @@ struct AST_INTERNAL::ProcessGenerator
 		if (found_anyedge_syncs) {
 			if (found_global_syncs)
 				always->input_error("Found non-synthesizable event list!\n");
-			log("Note: Assuming pure combinatorial block at %s in\n", always->loc_string());
+			log("Note: Assuming pure combinatorial block at %s in\n", always->location.to_string());
 			log("compliance with IEC 62142(E):2005 / IEEE Std. 1364.1(E):2002. Recommending\n");
 			log("use of @* instead of @(...) for better match of synthesis and simulation.\n");
 		}
@@ -405,22 +376,22 @@ struct AST_INTERNAL::ProcessGenerator
 				syncrule->signal = child->children[0]->genRTLIL();
 				if (GetSize(syncrule->signal) != 1)
 					always->input_error("Found posedge/negedge event on a signal that is not 1 bit wide!\n");
-				addChunkActions(syncrule->actions, subst_lvalue_from, subst_lvalue_to, true);
+				addChunkActions(syncrule->actions, subst_lvalue_from, subst_lvalue_to, child.get(), true);
 				proc->syncs.push_back(syncrule);
 			}
 		if (proc->syncs.empty()) {
 			RTLIL::SyncRule *syncrule = new RTLIL::SyncRule;
 			syncrule->type = found_global_syncs ? RTLIL::STg : RTLIL::STa;
 			syncrule->signal = RTLIL::SigSpec();
-			addChunkActions(syncrule->actions, subst_lvalue_from, subst_lvalue_to, true);
+			addChunkActions(syncrule->actions, subst_lvalue_from, subst_lvalue_to, always.get(), true);
 			proc->syncs.push_back(syncrule);
 		}
 
 		// create initial assignments for the temporary signals
-		if ((flag_nolatches || always->get_bool_attribute(ID::nolatches) || current_module->get_bool_attribute(ID::nolatches)) && !found_clocked_sync) {
+		if ((flag_nolatches || always->get_bool_attribute(ID::nolatches) || current_module->attributes.get_bool(ID::nolatches)) && !found_clocked_sync) {
 			subst_rvalue_map = subst_lvalue_from.to_sigbit_dict(RTLIL::SigSpec(RTLIL::State::Sx, GetSize(subst_lvalue_from)));
 		} else {
-			addChunkActions(current_case->actions, subst_lvalue_to, subst_lvalue_from);
+			addChunkActions(current_case->actions, subst_lvalue_to, subst_lvalue_from, always.get());
 			// Track initial assignments
 			for (auto &bit : subst_lvalue_to)
 				if (bit.wire != NULL)
@@ -441,15 +412,17 @@ struct AST_INTERNAL::ProcessGenerator
 			sync->type = RTLIL::SyncType::STi;
 			proc->syncs.push_back(sync);
 
-			log_assert(init_lvalue.size() == init_rvalue.size());
+			for (auto &init : init_actions) {
+				log_assert(init.lhs.size() == init.rhs.size());
 
-			int offset = 0;
-			for (auto &init_lvalue_c : init_lvalue.chunks()) {
-				RTLIL::SigSpec lhs = init_lvalue_c;
-				RTLIL::SigSpec rhs = init_rvalue.extract(offset, init_lvalue_c.width);
-				remove_unwanted_lvalue_bits(lhs, rhs);
-				sync->actions.push_back(RTLIL::SigSig(lhs, rhs));
-				offset += lhs.size();
+				int offset = 0;
+				for (auto &init_lvalue_c : init.lhs.chunks()) {
+					RTLIL::SigSpec lhs = init_lvalue_c;
+					RTLIL::SigSpec rhs = init.rhs.extract(offset, init_lvalue_c.width);
+					remove_unwanted_lvalue_bits(lhs, rhs);
+					sync->actions.push_back({lhs, rhs, init.attributes.get_src()});
+					offset += lhs.size();
+				}
 			}
 		}
 
@@ -486,13 +459,13 @@ struct AST_INTERNAL::ProcessGenerator
 			std::string wire_name;
 			do {
 				wire_name = stringf("$%d%s[%d:%d]", new_temp_count[chunk.wire]++,
-						chunk.wire->name.c_str(), chunk.width+chunk.offset-1, chunk.offset);;
+						chunk.wire->name, chunk.width+chunk.offset-1, chunk.offset);;
 				if (chunk.wire->name.str().find('$') != std::string::npos)
-					wire_name += stringf("$%d", autoidx++);
-			} while (current_module->wires_.count(wire_name) > 0);
+					wire_name += stringf("$%d", ast_autoidx());
+			} while (current_module->wire(wire_name) != nullptr);
 
 			RTLIL::Wire *wire = current_module->addWire(wire_name, chunk.width);
-			set_src_attr(wire, always.get());
+			set_src(wire, always.get());
 
 			chunk.wire = wire;
 			chunk.offset = 0;
@@ -502,7 +475,7 @@ struct AST_INTERNAL::ProcessGenerator
 	}
 
 	// recursively traverse the AST and collect all assigned signals
-	void collect_lvalues(RTLIL::SigSpec &reg, AstNode *ast, bool type_eq, bool type_le, bool run_sort_and_unify = true)
+	void collect_lvalues(RTLIL::SigSpec &reg, AstNode *ast, bool include_nonblocking, bool run_sort_and_unify = true)
 	{
 		switch (ast->type)
 		{
@@ -510,7 +483,7 @@ struct AST_INTERNAL::ProcessGenerator
 			for (auto& child : ast->children)
 				if (child != ast->children[0]) {
 					log_assert(child->type == AST_COND || child->type == AST_CONDX || child->type == AST_CONDZ);
-					collect_lvalues(reg, child.get(), type_eq, type_le, false);
+					collect_lvalues(reg, child.get(), include_nonblocking, false);
 				}
 			break;
 
@@ -521,17 +494,21 @@ struct AST_INTERNAL::ProcessGenerator
 		case AST_INITIAL:
 			for (auto& child : ast->children)
 				if (child->type == AST_BLOCK)
-					collect_lvalues(reg, child.get(), type_eq, type_le, false);
+					collect_lvalues(reg, child.get(), include_nonblocking, false);
 			break;
 
 		case AST_BLOCK:
 			for (auto& child : ast->children) {
-				if (child->type == AST_ASSIGN_EQ && type_eq)
+				if (child->type == AST_ASSIGN_EQ || (child->type == AST_ASSIGN_LE && include_nonblocking)) {
 					reg.append(child->children[0]->genRTLIL());
-				if (child->type == AST_ASSIGN_LE && type_le)
-					reg.append(child->children[0]->genRTLIL());
-				if (child->type == AST_CASE || child->type == AST_BLOCK)
-					collect_lvalues(reg, child.get(), type_eq, type_le, false);
+				} else if (child->type == AST_ASSIGN_LE && !lookahead_wires.empty()) {
+					auto lhs = child->children[0]->genRTLIL();
+					for (const auto &chunk : lhs.chunks())
+						if (lookahead_wires.count(chunk.wire))
+							reg.append(chunk);
+				} else if (child->type == AST_CASE || child->type == AST_BLOCK) {
+					collect_lvalues(reg, child.get(), include_nonblocking, false);
+				}
 			}
 			break;
 
@@ -559,7 +536,7 @@ struct AST_INTERNAL::ProcessGenerator
 
 		for (auto it = cs->actions.rbegin(); it != cs->actions.rend(); ++it) {
 			bool has_pattern = false;
-			for (auto &bit : it->first) {
+			for (auto &bit : it->lhs) {
 				if (bit.wire != NULL && remaining_bits.count(bit)) {
 					has_pattern = true;
 					remaining_bits.erase(bit);
@@ -567,7 +544,7 @@ struct AST_INTERNAL::ProcessGenerator
 			}
 
 			if (has_pattern) {
-				it->first.remove2(pattern_bits, &it->second);
+				it->lhs.remove2(pattern_bits, &it->rhs);
 			}
 
 			// Early exit if we've processed all bits in pattern
@@ -592,11 +569,10 @@ struct AST_INTERNAL::ProcessGenerator
 
 	// add an assignment (aka "action") but split it up in chunks. this way huge assignments
 	// are avoided and the generated $mux cells have a more "natural" size.
-	void addChunkActions(std::vector<RTLIL::SigSig> &actions, RTLIL::SigSpec lvalue, RTLIL::SigSpec rvalue, bool inSyncRule = false)
+	void addChunkActions(std::vector<RTLIL::SyncAction> &actions, RTLIL::SigSpec lvalue, RTLIL::SigSpec rvalue, AstNode *ast, bool inSyncRule = false)
 	{
 		if (inSyncRule && initSyncSignals.size() > 0) {
-			init_lvalue.append(lvalue.extract(initSyncSignals));
-			init_rvalue.append(lvalue.extract(initSyncSignals, &rvalue));
+			init_actions.push_back({lvalue.extract(initSyncSignals), lvalue.extract(initSyncSignals, &rvalue), src_ref(ast)});
 			lvalue.remove2(initSyncSignals, &rvalue);
 		}
 		log_assert(lvalue.size() == rvalue.size());
@@ -605,10 +581,10 @@ struct AST_INTERNAL::ProcessGenerator
 		for (auto &lvalue_c : lvalue.chunks()) {
 			RTLIL::SigSpec lhs = lvalue_c;
 			RTLIL::SigSpec rhs = rvalue.extract(offset, lvalue_c.width);
-			if (inSyncRule && lvalue_c.wire && lvalue_c.wire->get_bool_attribute(ID::nosync))
+			if (inSyncRule && lvalue_c.wire && lvalue_c.wire->attributes.get_bool(ID::nosync))
 				rhs = RTLIL::SigSpec(RTLIL::State::Sx, rhs.size());
 			remove_unwanted_lvalue_bits(lhs, rhs);
-			actions.push_back(RTLIL::SigSig(lhs, rhs));
+			actions.push_back({lhs, rhs, src_ref(ast)});
 			offset += lhs.size();
 		}
 	}
@@ -641,9 +617,12 @@ struct AST_INTERNAL::ProcessGenerator
 
 				lvalue.replace(subst_lvalue_map.stdmap());
 
-				if (ast->type == AST_ASSIGN_EQ) {
-					for (int i = 0; i < GetSize(unmapped_lvalue); i++)
-						subst_rvalue_map.set(unmapped_lvalue[i], rvalue[i]);
+				if (ast->type == AST_ASSIGN_EQ || !lookahead_wires.empty()) {
+					for (int i = 0; i < GetSize(unmapped_lvalue); i++) {
+						const auto &bit = unmapped_lvalue[i];
+						if (ast->type == AST_ASSIGN_EQ || lookahead_wires.count(bit.wire))
+							subst_rvalue_map.set(bit, rvalue[i]);
+					}
 				}
 
 				// Check if any bits in lvalue have been assigned before in current_case
@@ -664,7 +643,7 @@ struct AST_INTERNAL::ProcessGenerator
 						current_case_assigned_bits.insert(bit);
 
 				remove_unwanted_lvalue_bits(lvalue, rvalue);
-				current_case->actions.push_back(RTLIL::SigSig(lvalue, rvalue));
+				current_case->actions.push_back({lvalue, rvalue, src_ref(ast)});
 			}
 			break;
 
@@ -674,19 +653,16 @@ struct AST_INTERNAL::ProcessGenerator
 				bool sign_hint;
 				ast->detectSignWidth(width_hint, sign_hint);
 
-				RTLIL::SwitchRule *sw = new RTLIL::SwitchRule;
-				set_src_attr(sw, ast);
+				RTLIL::SwitchRule *sw = new RTLIL::SwitchRule(current_module);
+				set_src(sw, ast);
 				sw->signal = ast->children[0]->genWidthRTLIL(width_hint, sign_hint, &subst_rvalue_map.stdmap());
+				sw->signal_attributes.set_src(src_ref(ast->children[0].get()));
 				current_case->switches.push_back(sw);
 
-				for (auto &attr : ast->attributes) {
-					if (attr.second->type != AST_CONSTANT)
-						ast->input_error("Attribute `%s' with non-constant value!\n", attr.first);
-					sw->attributes[attr.first] = attr.second->asAttrConst();
-				}
+				import_ast_attributes(sw, ast);
 
 				RTLIL::SigSpec this_case_eq_lvalue;
-				collect_lvalues(this_case_eq_lvalue, ast, true, false);
+				collect_lvalues(this_case_eq_lvalue, ast, false);
 
 				RTLIL::SigSpec this_case_eq_ltemp = new_temp_signal(this_case_eq_lvalue);
 
@@ -708,30 +684,40 @@ struct AST_INTERNAL::ProcessGenerator
 						subst_lvalue_map.set(this_case_eq_lvalue[i], this_case_eq_ltemp[i]);
 
 					RTLIL::CaseRule *backup_case = current_case;
-					current_case = new RTLIL::CaseRule;
+					current_case = new RTLIL::CaseRule(current_module);
 					pool<RTLIL::SigBit> backup_assigned_bits = std::move(current_case_assigned_bits);
 					current_case_assigned_bits.clear();
-					set_src_attr(current_case, child.get());
+					current_case->compare_attributes.set_src(src_ref(child.get()));
 					last_generated_case = current_case;
-					addChunkActions(current_case->actions, this_case_eq_ltemp, this_case_eq_rvalue);
+					AstNode *block = nullptr;
+					for (auto& node : child->children) {
+						if (node->type == AST_DEFAULT) {
+							default_case = current_case;
+						} else if (node->type == AST_BLOCK) {
+							log_assert(block == nullptr);
+							block = node.get();
+						} else {
+							current_case->compare.push_back(node->genWidthRTLIL(width_hint, sign_hint, &subst_rvalue_map.stdmap()));
+						}
+					}
+					log_assert(block != nullptr);
+					set_src(current_case, block);
+					addChunkActions(current_case->actions, this_case_eq_ltemp, this_case_eq_rvalue, block);
 					// Track temp assignments
 					for (auto &bit : this_case_eq_ltemp)
 						if (bit.wire != NULL)
 							current_case_assigned_bits.insert(bit);
-					for (auto& node : child->children) {
-						if (node->type == AST_DEFAULT)
-							default_case = current_case;
-						else if (node->type == AST_BLOCK)
-							processAst(node.get());
-						else
-							current_case->compare.push_back(node->genWidthRTLIL(width_hint, sign_hint, &subst_rvalue_map.stdmap()));
-					}
+					processAst(block);
 					if (default_case != current_case)
 						sw->cases.push_back(current_case);
 					else
 						log_assert(current_case->compare.size() == 0);
 					current_case = backup_case;
+					auto child_bits = std::move(current_case_assigned_bits);
 					current_case_assigned_bits = std::move(backup_assigned_bits);
+					// collapse bits assigned in child nodes of AST into current case
+					for (auto bit : child_bits)
+						current_case_assigned_bits.insert(bit);
 
 					subst_lvalue_map.restore();
 					subst_rvalue_map.restore();
@@ -744,14 +730,14 @@ struct AST_INTERNAL::ProcessGenerator
 					// optimizations take care of the rest
 					last_generated_case->compare.clear();
 			#else
-					default_case = new RTLIL::CaseRule;
-					addChunkActions(default_case->actions, this_case_eq_ltemp, SigSpec(State::Sx, GetSize(this_case_eq_rvalue)));
+					default_case = new RTLIL::CaseRule(current_module);
+					addChunkActions(default_case->actions, this_case_eq_ltemp, SigSpec(State::Sx, GetSize(this_case_eq_rvalue)), ast);
 					sw->cases.push_back(default_case);
 			#endif
 				} else {
 					if (default_case == nullptr) {
-						default_case = new RTLIL::CaseRule;
-						addChunkActions(default_case->actions, this_case_eq_ltemp, this_case_eq_rvalue);
+						default_case = new RTLIL::CaseRule(current_module);
+						addChunkActions(default_case->actions, this_case_eq_ltemp, this_case_eq_rvalue, ast);
 					}
 					sw->cases.push_back(default_case);
 				}
@@ -773,7 +759,7 @@ struct AST_INTERNAL::ProcessGenerator
 				if (has_overlap)
 					removeSignalFromCaseTree(this_case_eq_lvalue, current_case);
 
-				addChunkActions(current_case->actions, this_case_eq_lvalue, this_case_eq_ltemp);
+				addChunkActions(current_case->actions, this_case_eq_lvalue, this_case_eq_ltemp, ast);
 				// Track newly assigned bits
 				for (auto &bit : this_case_eq_lvalue)
 					if (bit.wire != NULL)
@@ -797,13 +783,12 @@ struct AST_INTERNAL::ProcessGenerator
 		case AST_TCALL:
 			if (ast->str == "$display" || ast->str == "$displayb" || ast->str == "$displayh" || ast->str == "$displayo" ||
 		  ast->str == "$write"   || ast->str == "$writeb"   || ast->str == "$writeh"   || ast->str == "$writeo") {
-				std::stringstream sstr;
-				sstr << ast->str << "$" << ast->location.begin.filename << ":" << ast->location.begin.line << "$" << (autoidx++);
+				IdString name = intern_src_name(current_module->design, ast->location, ast->str, ast_autoidx());
 
-				Wire *en = current_module->addWire(sstr.str() + "_EN", 1);
-				set_src_attr(en, ast);
-				proc->root_case.actions.push_back(SigSig(en, false));
-				current_case->actions.push_back(SigSig(en, true));
+				Wire *en = current_module->addWire(TwineSpec::Suffix{name, "_EN"}, 1);
+				set_src(en, ast);
+				proc->root_case.actions.push_back({en, SigSpec(false), src_ref(ast)});
+				current_case->actions.push_back({en, SigSpec(true), src_ref(ast)});
 
 				RTLIL::SigSpec triggers;
 				RTLIL::Const::Builder polarity_builder;
@@ -818,8 +803,8 @@ struct AST_INTERNAL::ProcessGenerator
 				}
 				RTLIL::Const polarity = polarity_builder.build();
 
-				RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($print));
-				set_src_attr(cell, ast);
+				RTLIL::Cell *cell = current_module->addCell(name, ID($print));
+				set_src(cell, ast);
 				cell->setParam(ID::TRG_WIDTH, triggers.size());
 				cell->setParam(ID::TRG_ENABLE, (always->type == AST_INITIAL) || !triggers.empty());
 				cell->setParam(ID::TRG_POLARITY, polarity);
@@ -842,8 +827,7 @@ struct AST_INTERNAL::ProcessGenerator
 					node->detectSignWidth(width, is_signed, nullptr);
 
 					VerilogFmtArg arg = {};
-					arg.filename = *node->location.begin.filename;
-					arg.first_line = node->location.begin.line;
+					arg.src = node->location.to_loc();
 					if (node->type == AST_CONSTANT && node->is_string) {
 						arg.type = VerilogFmtArg::STRING;
 						arg.str = node->bitsAsConst().decode_string();
@@ -869,7 +853,7 @@ struct AST_INTERNAL::ProcessGenerator
 					fmt.append_literal("\n");
 				fmt.emit_rtlil(cell);
 			} else if (!ast->str.empty()) {
-				log_file_error(*ast->location.begin.filename, ast->location.begin.line, "Found unsupported invocation of system task `%s'!\n", ast->str);
+				log_file_error(ast->location.to_loc(), "Found unsupported invocation of system task `%s'!\n", ast->str);
 			}
 			break;
 
@@ -889,19 +873,20 @@ struct AST_INTERNAL::ProcessGenerator
 
 				IdString cellname;
 				if (ast->str.empty())
-					cellname = stringf("$%s$%s:%d$%d", flavor, RTLIL::encode_filename(*ast->location.begin.filename), ast->location.begin.line, autoidx++);
+					cellname = intern_src_name(current_module->design, ast->location,
+							stringf("$%s", flavor), ast_autoidx());
 				else
-					cellname = ast->str;
+					cellname = current_module->twines().add(ast->str);
 				check_unique_id(current_module, cellname, ast, "procedural assertion");
 
 				RTLIL::SigSpec check = ast->children[0]->genWidthRTLIL(-1, false, &subst_rvalue_map.stdmap());
 				if (GetSize(check) != 1)
 					check = current_module->ReduceBool(NEW_ID, check);
 
-				Wire *en = current_module->addWire(cellname.str() + "_EN", 1);
-				set_src_attr(en, ast);
-				proc->root_case.actions.push_back(SigSig(en, false));
-				current_case->actions.push_back(SigSig(en, true));
+				Wire *en = current_module->addWire(TwineSpec::Suffix{cellname, "_EN"}, 1);
+				set_src(en, ast);
+				proc->root_case.actions.push_back({en, SigSpec(false), src_ref(ast)});
+				current_case->actions.push_back({en, SigSpec(true), src_ref(ast)});
 
 				RTLIL::SigSpec triggers;
 				RTLIL::Const::Builder polarity_builder;
@@ -917,13 +902,9 @@ struct AST_INTERNAL::ProcessGenerator
 				RTLIL::Const polarity = polarity_builder.build();
 
 				RTLIL::Cell *cell = current_module->addCell(cellname, ID($check));
-				set_src_attr(cell, ast);
-				cell->set_bool_attribute(ID(keep));
-				for (auto &attr : ast->attributes) {
-					if (attr.second->type != AST_CONSTANT)
-						log_file_error(*ast->location.begin.filename, ast->location.begin.line, "Attribute `%s' with non-constant value!\n", attr.first);
-					cell->attributes[attr.first] = attr.second->asAttrConst();
-				}
+				set_src(cell, ast);
+				cell->attributes.set_bool(ID(keep));
+				import_ast_attributes(cell, ast);
 				cell->setParam(ID::FLAVOR, flavor);
 				cell->setParam(ID::TRG_WIDTH, triggers.size());
 				cell->setParam(ID::TRG_ENABLE, (always->type == AST_INITIAL) || !triggers.empty());
@@ -957,90 +938,27 @@ struct AST_INTERNAL::ProcessGenerator
 		for (auto& child : always->children)
 			if (child->type == AST_MEMWR)
 			{
-				std::string memid = child->str;
+				std::string memid_str = child->str;
 				int portid = child->children[3]->asInt(false);
 				int cur_idx = GetSize(sync->mem_write_actions);
 				RTLIL::MemWriteAction action;
-				set_src_attr(&action, child.get());
-				action.memid = memid;
+				set_src(&action, child.get());
+				action.memid = current_module->twines().add(memid_str);
 				action.address = child->children[0]->genWidthRTLIL(-1, true, &subst_rvalue_map.stdmap());
-				action.data = child->children[1]->genWidthRTLIL(current_module->memories[memid]->width, true, &subst_rvalue_map.stdmap());
+				action.data = child->children[1]->genWidthRTLIL(current_module->memories[action.memid]->width, true, &subst_rvalue_map.stdmap());
 				action.enable = child->children[2]->genWidthRTLIL(-1, true, &subst_rvalue_map.stdmap());
 				RTLIL::Const orig_priority_mask = child->children[4]->bitsAsConst();
 				RTLIL::Const priority_mask = RTLIL::Const(0, cur_idx);
 				for (int i = 0; i < portid; i++) {
-					int new_bit = port_map[std::make_pair(memid, i)];
+					int new_bit = port_map[std::make_pair(memid_str, i)];
 					priority_mask.set(new_bit, orig_priority_mask[i]);
 				}
 				action.priority_mask = priority_mask;
 				sync->mem_write_actions.push_back(action);
-				port_map[std::make_pair(memid, portid)] = cur_idx;
+				port_map[std::make_pair(memid_str, portid)] = cur_idx;
 			}
 	}
 };
-
-// Generate RTLIL for a bind construct
-//
-// The AST node will have one or more AST_IDENTIFIER children, which were added
-// by bind_target_instance in the parser. After these, it will have one or more
-// cells, as parsed by single_cell. These have type AST_CELL.
-//
-// If there is more than one AST_IDENTIFIER, the first one should be considered
-// a module identifier. If there is only one AST_IDENTIFIER, we can't tell at
-// this point whether it's a module/interface name or the name of an instance
-// because the correct interpretation depends on what's visible at elaboration
-// time. For now, we just treat it as a target instance with unknown type, and
-// we'll deal with the corner case in the hierarchy pass.
-//
-// To simplify downstream code, RTLIL::Binding only has a single target and
-// single bound instance. If we see the syntax that allows more than one of
-// either, we split it into multiple Binding objects.
-std::vector<RTLIL::Binding *> AstNode::genBindings() const
-{
-	// Partition children into identifiers and cells
-	int num_ids = 0;
-	for (int i = 0; i < GetSize(children); ++i) {
-		if (children[i]->type != AST_IDENTIFIER) {
-			log_assert(i > 0);
-			num_ids = i;
-			break;
-		}
-	}
-
-	// We should have found at least one child that's not an identifier
-	log_assert(num_ids > 0);
-
-	// Make sense of the identifiers, extracting a possible type name and a
-	// list of hierarchical IDs. We represent an unknown type with an empty
-	// string.
-	RTLIL::IdString tgt_type;
-	int first_tgt_inst = 0;
-	if (num_ids > 1) {
-		tgt_type = children[0]->str;
-		first_tgt_inst = 1;
-	}
-
-	std::vector<RTLIL::Binding *> ret;
-
-	// At this point, we know that children with index >= first_tgt_inst and
-	// index < num_ids are (hierarchical?) names of target instances. Make a
-	// binding object for each of them, and fill in the generated instance
-	// cells each time.
-	for (int i = first_tgt_inst; i < num_ids; ++i) {
-		const AstNode &tgt_child = *children[i];
-
-		for (int j = num_ids; j < GetSize(children); ++j) {
-			const AstNode &cell_child = *children[j];
-
-			log_assert(cell_child.type == AST_CELL);
-
-			ret.push_back(new AST::Binding(tgt_type, tgt_child.str,
-			                               cell_child));
-		}
-	}
-
-	return ret;
-}
 
 // detect sign and width of an expression
 void AstNode::detectSignWidthWorker(int &width_hint, bool &sign_hint, bool *found_real)
@@ -1131,8 +1049,8 @@ void AstNode::detectSignWidthWorker(int &width_hint, bool &sign_hint, bool *foun
 			if (range->children.size() == 1)
 				this_width = 1;
 			else if (!range->range_valid) {
-				auto left_at_zero_ast = children[0]->children[0]->clone_at_zero();
-				auto right_at_zero_ast = children[0]->children.size() >= 2 ? children[0]->children[1]->clone_at_zero() : left_at_zero_ast->clone();
+				auto left_at_zero_ast = range->children[0]->clone_at_zero();
+				auto right_at_zero_ast = range->children[1]->clone_at_zero();
 				while (left_at_zero_ast->simplify(true, 1, -1, false)) { }
 				while (right_at_zero_ast->simplify(true, 1, -1, false)) { }
 				if (left_at_zero_ast->type != AST_CONSTANT || right_at_zero_ast->type != AST_CONSTANT)
@@ -1173,7 +1091,7 @@ void AstNode::detectSignWidthWorker(int &width_hint, bool &sign_hint, bool *foun
 		while (children.at(0)->simplify(true, 1, -1, false)) { }
 		if (children.at(0)->type != AST_CONSTANT)
 			input_error("Static cast with non constant expression!\n");
-		children.at(1)->detectSignWidthWorker(width_hint, sign_hint);
+		children.at(1)->detectSignWidthWorker(sub_width_hint, sign_hint);
 		this_width = children.at(0)->bitsAsConst().as_int();
 		width_hint = max(width_hint, this_width);
 		if (width_hint <= 0)
@@ -1458,15 +1376,15 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 		// If a port in a module with unknown type is found, mark it with the attribute 'is_interface'
 		// This is used by the hierarchy pass to know when it can replace interface connection with the individual
 		// signals.
-		RTLIL::IdString id = str;
+		const std::string &id = str;
 		check_unique_id(current_module, id, this, "interface port");
-		RTLIL::Wire *wire = current_module->addWire(id, 1);
-		set_src_attr(wire, this);
+		RTLIL::Wire *wire = current_module->addWire(intern_hier_name(current_module->design, id), 1);
+		set_src(wire, this);
 		wire->start_offset = 0;
 		wire->port_id = port_id;
 		wire->port_input = true;
 		wire->port_output = true;
-		wire->set_bool_attribute(ID::is_interface);
+		wire->attributes.set_bool(ID::is_interface);
 		if (children.size() > 0) {
 			for(size_t i=0; i<children.size();i++) {
 				if(children[i]->type == AST_INTERFACEPORTTYPE) {
@@ -1486,9 +1404,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 	// remember the parameter, needed for example in techmap
 	case AST_PARAMETER:
-		current_module->avail_parameters(str);
+		current_module->avail_parameters(current_module->twines().add(str));
 		if (GetSize(children) >= 1 && children[0]->type == AST_CONSTANT) {
-			current_module->parameter_default_values[str] = children[0]->asParaConst();
+			current_module->parameter_default_values[current_module->twines().add(str)] = children[0]->asParaConst();
 		}
 		YS_FALLTHROUGH
 	case AST_LOCALPARAM:
@@ -1498,20 +1416,19 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				input_error("Parameter `%s' with non-constant value!\n", str);
 
 			RTLIL::Const val = children[0]->bitsAsConst();
-			RTLIL::IdString id = str;
+			const std::string &id = str;
 			check_unique_id(current_module, id, this, "pwire");
-			RTLIL::Wire *wire = current_module->addWire(id, GetSize(val));
+			RTLIL::Wire *wire = current_module->addWire(intern_hier_name(current_module->design, id), GetSize(val));
 			current_module->connect(wire, val);
 			wire->is_signed = children[0]->is_signed;
 
-			set_src_attr(wire, this);
-			wire->attributes[type == AST_PARAMETER ? ID::parameter : ID::localparam] = 1;
+			set_src(wire, this);
+			if (type == AST_PARAMETER)
+				wire->attributes[ID::parameter] = 1;
+			else
+				wire->attributes[ID::localparam] = 1;
 
-			for (auto &attr : attributes) {
-				if (attr.second->type != AST_CONSTANT)
-					input_error("Attribute `%s' with non-constant value!\n", attr.first);
-				wire->attributes[attr.first] = attr.second->asAttrConst();
-			}
+			import_ast_attributes(wire, this);
 		}
 		break;
 
@@ -1523,10 +1440,10 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			if (!(range_left + 1 >= range_right))
 				input_error("Signal `%s' with invalid width range %d!\n", str, range_left - range_right + 1);
 
-			RTLIL::IdString id = str;
+			const std::string &id = str;
 			check_unique_id(current_module, id, this, "signal");
-			RTLIL::Wire *wire = current_module->addWire(id, range_left - range_right + 1);
-			set_src_attr(wire, this);
+			RTLIL::Wire *wire = current_module->addWire(intern_hier_name(current_module->design, id), range_left - range_right + 1);
+			set_src(wire, this);
 			wire->start_offset = range_right;
 			wire->port_id = port_id;
 			wire->port_input = is_input;
@@ -1535,14 +1452,10 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			wire->is_signed = is_signed;
 
-			for (auto &attr : attributes) {
-				if (attr.second->type != AST_CONSTANT)
-					input_error("Attribute `%s' with non-constant value!\n", attr.first);
-				wire->attributes[attr.first] = attr.second->asAttrConst();
-			}
+			import_ast_attributes(wire, this);
 
-			if (is_wand) wire->set_bool_attribute(ID::wand);
-			if (is_wor)  wire->set_bool_attribute(ID::wor);
+			if (is_wand) wire->attributes.set_bool(ID::wand);
+			if (is_wor)  wire->attributes.set_bool(ID::wor);
 		}
 		break;
 
@@ -1555,9 +1468,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			if (!children[0]->range_valid || !children[1]->range_valid)
 				input_error("Memory `%s' with non-constant width or size!\n", str);
 
-			RTLIL::Memory *memory = new RTLIL::Memory;
-			set_src_attr(memory, this);
-			memory->name = str;
+			check_unique_id(current_module, str, this, "memory");
+			RTLIL::Memory *memory = current_module->addMemory(intern_hier_name(current_module->design, str));
+			set_src(memory, this);
 			memory->width = children[0]->range_left - children[0]->range_right + 1;
 			if (children[1]->range_right < children[1]->range_left) {
 				memory->start_offset = children[1]->range_right;
@@ -1566,14 +1479,8 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				memory->start_offset = children[1]->range_left;
 				memory->size = children[1]->range_right - children[1]->range_left + 1;
 			}
-			check_unique_id(current_module, memory->name, this, "memory");
-			current_module->memories[memory->name] = memory;
 
-			for (auto &attr : attributes) {
-				if (attr.second->type != AST_CONSTANT)
-					input_error("Attribute `%s' with non-constant value!\n", attr.first);
-				memory->attributes[attr.first] = attr.second->asAttrConst();
-			}
+			import_ast_attributes(memory, this);
 		}
 		break;
 
@@ -1594,7 +1501,7 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			}
 
 			RTLIL::SigSpec sig = realAsConst(width_hint);
-			log_file_warning(*location.begin.filename, location.begin.line, "converting real value %e to binary %s.\n", realvalue, log_signal(sig));
+			log_file_warning(location.to_loc(), "converting real value %e to binary %s.\n", realvalue, log_signal(sig));
 			return sig;
 		}
 
@@ -1613,20 +1520,15 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			log_assert(id2ast != nullptr);
 
-			if (id2ast->type == AST_AUTOWIRE && current_module->wires_.count(str) == 0) {
-				RTLIL::Wire *wire = current_module->addWire(str);
-				set_src_attr(wire, this);
-				wire->name = str;
+			IdString str_ref = intern_hier_name(current_module->design, str);
 
-				// If we are currently processing a bind directive which wires up
-				// signals or parameters explicitly, rather than with .*, then
-				// current_module will start out empty and we don't want to warn the
-				// user about it: we'll spot broken wiring later, when we run the
-				// hierarchy pass.
-				if (dynamic_cast<RTLIL::Binding*>(current_module)) {
-					/* nothing to do here */
-				} else if (flag_autowire)
-					log_file_warning(*location.begin.filename, location.begin.line, "Identifier `%s' is implicitly declared.\n", str);
+			if (id2ast->type == AST_AUTOWIRE && current_module->wire(str_ref) == nullptr) {
+				RTLIL::Wire *wire = current_module->addWire(str_ref);
+				str_ref = wire->name;
+				set_src(wire, this);
+
+				if (flag_autowire)
+					log_file_warning(location.to_loc(), "Identifier `%s' is implicitly declared.\n", str);
 				else
 					input_error("Identifier `%s' is implicitly declared and `default_nettype is set to none.\n", str);
 			}
@@ -1636,9 +1538,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				chunk = RTLIL::Const(id2ast->children[0]->bits);
 				goto use_const_chunk;
 			}
-			else if ((id2ast->type == AST_WIRE || id2ast->type == AST_AUTOWIRE || id2ast->type == AST_MEMORY) && current_module->wires_.count(str) != 0) {
-				RTLIL::Wire *current_wire = current_module->wire(str);
-				if (current_wire->get_bool_attribute(ID::is_interface))
+			else if ((id2ast->type == AST_WIRE || id2ast->type == AST_AUTOWIRE || id2ast->type == AST_MEMORY) && current_module->wire(str_ref) != nullptr) {
+				RTLIL::Wire *current_wire = current_module->wire(str_ref);
+				if (current_wire->attributes.get_bool(ID::is_interface))
 					is_interface = true;
 				// Ignore
 			}
@@ -1657,16 +1559,16 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			// This makes it possible for the hierarchy pass to see what are interface connections and then replace them
 			// with the individual signals:
 			if (is_interface) {
-				IdString dummy_wire_name = stringf("$dummywireforinterface%s", str);
+				IdString dummy_wire_name = current_module->twines().add(stringf("$dummywireforinterface%s", str));
 				RTLIL::Wire *dummy_wire = current_module->wire(dummy_wire_name);
 				if (!dummy_wire) {
 					dummy_wire = current_module->addWire(dummy_wire_name);
-					dummy_wire->set_bool_attribute(ID::is_interface);
+					dummy_wire->attributes.set_bool(ID::is_interface);
 				}
 				return dummy_wire;
 			}
 
-			wire = current_module->wires_[str];
+			wire = current_module->wire(str_ref);
 			chunk.wire = wire;
 			chunk.width = wire->width;
 			chunk.offset = 0;
@@ -1731,11 +1633,11 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 						chunk.offset = source_width - (chunk.offset + chunk.width);
 					if (chunk.offset > chunk_left || chunk.offset + chunk.width < chunk_right) {
 						if (chunk.width == 1)
-							log_file_warning(*location.begin.filename, location.begin.line, "Range select out of bounds on signal `%s': Setting result bit to undef.\n",
-									str.c_str());
+							log_file_warning(location.to_loc(),	"Range select out of bounds on signal `%s': Setting result bit to undef.\n",
+									str);
 						else
-							log_file_warning(*location.begin.filename, location.begin.line, "Range select [%d:%d] out of bounds on signal `%s': Setting all %d result bits to undef.\n",
-									children[0]->range_left, children[0]->range_right, str.c_str(), chunk.width);
+							log_file_warning(location.to_loc(), "Range select [%d:%d] out of bounds on signal `%s': Setting all %d result bits to undef.\n",
+									children[0]->range_left, children[0]->range_right, str, chunk.width);
 						chunk = RTLIL::SigChunk(RTLIL::State::Sx, chunk.width);
 					} else {
 						if (chunk.offset + chunk.width - 1 > chunk_left) {
@@ -1748,11 +1650,11 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 							chunk.offset += add_undef_bits_lsb;
 						}
 						if (add_undef_bits_lsb)
-							log_file_warning(*location.begin.filename, location.begin.line, "Range [%d:%d] select out of bounds on signal `%s': Setting %d LSB bits to undef.\n",
-									children[0]->range_left, children[0]->range_right, str.c_str(), add_undef_bits_lsb);
+							log_file_warning(location.to_loc(), "Range [%d:%d] select out of bounds on signal `%s': Setting %d LSB bits to undef.\n",
+									children[0]->range_left, children[0]->range_right, str, add_undef_bits_lsb);
 						if (add_undef_bits_msb)
-							log_file_warning(*location.begin.filename, location.begin.line, "Range [%d:%d] select out of bounds on signal `%s': Setting %d MSB bits to undef.\n",
-									children[0]->range_left, children[0]->range_right, str.c_str(), add_undef_bits_msb);
+							log_file_warning(location.to_loc(), "Range [%d:%d] select out of bounds on signal `%s': Setting %d MSB bits to undef.\n",
+									children[0]->range_left, children[0]->range_right, str, add_undef_bits_msb);
 					}
 				}
 			}
@@ -2027,14 +1929,16 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 	// generate $memrd cells for memory read ports
 	case AST_MEMRD:
 		{
-			std::stringstream sstr;
-			sstr << "$memrd$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+			IdString name = current_module->twines().add(TwineSpec::Suffix{
+					intern_src_name(current_module->design, location, "$memrd", ast_autoidx()),
+					stringf("$%s", str)});
 
-			RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($memrd));
-			set_src_attr(cell, this);
+			RTLIL::Cell *cell = current_module->addCell(name, ID($memrd));
+			set_src(cell, this);
 
-			RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_DATA", current_module->memories[str]->width);
-			set_src_attr(wire, this);
+			IdString mem_tw = current_module->twines().find(str);
+			RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_DATA", current_module->memories[mem_tw]->width);
+			set_src(wire, this);
 
 			int mem_width, mem_size, addr_bits;
 			is_signed = id2ast->is_signed;
@@ -2065,13 +1969,14 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 	// generate $meminit cells
 	case AST_MEMINIT:
 		{
-			std::stringstream sstr;
-			sstr << "$meminit$" << str << "$" << RTLIL::encode_filename(*location.begin.filename) << ":" << location.begin.line << "$" << (autoidx++);
+			IdString name = current_module->twines().add(TwineSpec::Suffix{
+					intern_src_name(current_module->design, location, "$meminit", ast_autoidx()),
+					stringf("$%s", str)});
 
 			SigSpec en_sig = children[2]->genRTLIL();
 
-			RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($meminit_v2));
-			set_src_attr(cell, this);
+			RTLIL::Cell *cell = current_module->addCell(name, ID($meminit_v2));
+			set_src(cell, this);
 
 			int mem_width, mem_size, addr_bits;
 			id2ast->meminfo(mem_width, mem_size, addr_bits);
@@ -2083,15 +1988,16 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			SigSpec addr_sig = children[0]->genRTLIL();
 
+			IdString mem_tw = current_module->twines().find(str);
 			cell->setPort(ID::ADDR, addr_sig);
-			cell->setPort(ID::DATA, children[1]->genWidthRTLIL(current_module->memories[str]->width * num_words, true));
+			cell->setPort(ID::DATA, children[1]->genWidthRTLIL(current_module->memories[mem_tw]->width * num_words, true));
 			cell->setPort(ID::EN, en_sig);
 
 			cell->parameters[ID::MEMID] = RTLIL::Const(str);
 			cell->parameters[ID::ABITS] = RTLIL::Const(GetSize(addr_sig));
-			cell->parameters[ID::WIDTH] = RTLIL::Const(current_module->memories[str]->width);
+			cell->parameters[ID::WIDTH] = RTLIL::Const(current_module->memories[mem_tw]->width);
 
-			cell->parameters[ID::PRIORITY] = RTLIL::Const(autoidx-1);
+			cell->parameters[ID::PRIORITY] = RTLIL::Const(current_module->twines().autoidx()-1);
 		}
 		break;
 
@@ -2111,9 +2017,10 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			IdString cellname;
 			if (str.empty())
-				cellname = stringf("$%s$%s:%d$%d", flavor, RTLIL::encode_filename(*location.begin.filename), location.begin.line, autoidx++);
+				cellname = intern_src_name(current_module->design, location,
+						stringf("$%s", flavor), ast_autoidx());
 			else
-				cellname = str;
+				cellname = current_module->twines().add(str);
 			check_unique_id(current_module, cellname, this, "procedural assertion");
 
 			RTLIL::SigSpec check = children[0]->genRTLIL();
@@ -2121,12 +2028,8 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				check = current_module->ReduceBool(NEW_ID, check);
 
 			RTLIL::Cell *cell = current_module->addCell(cellname, ID($check));
-			set_src_attr(cell, this);
-			for (auto &attr : attributes) {
-				if (attr.second->type != AST_CONSTANT)
-					input_error("Attribute `%s' with non-constant value!\n", attr.first);
-				cell->attributes[attr.first] = attr.second->asAttrConst();
-			}
+			set_src(cell, this);
+			import_ast_attributes(cell, this);
 			cell->setParam(ID(FLAVOR), flavor);
 			cell->parameters[ID::TRG_WIDTH] = 0;
 			cell->parameters[ID::TRG_ENABLE] = 0;
@@ -2154,7 +2057,7 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 						new_left.append(left[i]);
 						new_right.append(right[i]);
 					}
-				log_file_warning(*location.begin.filename, location.begin.line, "Ignoring assignment to constant bits:\n"
+				log_file_warning(location.to_loc(), "Ignoring assignment to constant bits:\n"
 						"    old assignment: %s = %s\n    new assignment: %s = %s.\n",
 						log_signal(left), log_signal(right),
 						log_signal(new_left), log_signal(new_right));
@@ -2170,28 +2073,29 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 		{
 			int port_counter = 0, para_counter = 0;
 
-			RTLIL::IdString id = str;
+			const std::string &id = str;
 			check_unique_id(current_module, id, this, "cell");
-			RTLIL::Cell *cell = current_module->addCell(id, "");
-			set_src_attr(cell, this);
+			RTLIL::Cell *cell = current_module->addCell(intern_hier_name(current_module->design, id), IdString::Null);
+			set_src(cell, this);
 
 			for (auto it = children.begin(); it != children.end(); it++) {
 				auto* child = it->get();
 				if (child->type == AST_CELLTYPE) {
-					cell->type = child->str;
-					if (flag_icells && cell->type.begins_with("\\$"))
-						cell->type = cell->type.substr(1);
+					std::string type_str = child->str;
+					if (flag_icells && type_str.size() >= 2 && type_str[0] == '\\' && type_str[1] == '$')
+						type_str = type_str.substr(1);
+					cell->type = current_module->twines().add(type_str);
 					continue;
 				}
 				if (child->type == AST_PARASET) {
-					IdString paraname = child->str.empty() ? stringf("$%d", ++para_counter) : child->str;
+					IdString paraname = current_module->twines().add(child->str.empty() ? stringf("$%d", ++para_counter) : child->str);
 					const auto* value = child->children[0].get();
 					if (value->type == AST_REALVALUE)
-						log_file_warning(*location.begin.filename, location.begin.line, "Replacing floating point parameter %s.%s = %f with string.\n",
-								cell, paraname.unescape(), value->realvalue);
+						log_file_warning(location.to_loc(), "Replacing floating point parameter %s.%s = %f with string.\n",
+								cell, PooledName(current_module->design, paraname).unescape(), value->realvalue);
 					else if (value->type != AST_CONSTANT)
 						input_error("Parameter %s.%s with non-constant value!\n",
-								cell, paraname.unescape());
+								cell, PooledName(current_module->design, paraname).unescape());
 					cell->parameters[paraname] = value->asParaConst();
 					continue;
 				}
@@ -2218,7 +2122,7 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 						} else if (arg->is_signed) {
 							// non-trivial signed nodes are indirected through
 							// signed wires to enable sign extension
-							RTLIL::IdString wire_name = NEW_ID;
+							IdString wire_name = current_module->twines().add(NEW_ID);
 							RTLIL::Wire *wire = current_module->addWire(wire_name, GetSize(sig));
 							wire->is_signed = true;
 							current_module->connect(wire, sig);
@@ -2228,9 +2132,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 					if (child->str.size() == 0) {
 						char buf[100];
 						snprintf(buf, 100, "$%d", ++port_counter);
-						cell->setPort(buf, sig);
+						cell->setPort(current_module->twines().add(buf), sig);
 					} else {
-						cell->setPort(child->str, sig);
+						cell->setPort(current_module->twines().add(child->str), sig);
 					}
 					continue;
 				}
@@ -2239,13 +2143,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			// Set attribute 'module_not_derived' which will be cleared again after the hierarchy pass
 			if (cell->type.isPublic())
-				cell->set_bool_attribute(ID::module_not_derived);
+				cell->attributes.set_bool(ID::module_not_derived);
 
-			for (auto &attr : attributes) {
-				if (attr.second->type != AST_CONSTANT)
-					input_error("Attribute `%s' with non-constant value.\n", attr.first);
-				cell->attributes[attr.first] = attr.second->asAttrConst();
-			}
+			import_ast_attributes(cell, this);
 			if (cell->type == ID($specify2)) {
 				int src_width = GetSize(cell->getPort(ID::SRC));
 				int dst_width = GetSize(cell->getPort(ID::DST));
@@ -2288,14 +2188,14 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			int sz = children.size();
 			if (str == "$info") {
 				if (sz > 0)
-					log_file_info(*location.begin.filename, location.begin.line, "%s.\n", children[0]->str);
+					log_file_info(location.to_loc(), "%s.\n", children[0]->str);
 				else
-					log_file_info(*location.begin.filename, location.begin.line, "\n");
+					log_file_info(location.to_loc(), "\n");
 			} else if (str == "$warning") {
 				if (sz > 0)
-					log_file_warning(*location.begin.filename, location.begin.line, "%s.\n", children[0]->str);
+					log_file_warning(location.to_loc(), "%s.\n", children[0]->str);
 				else
-					log_file_warning(*location.begin.filename, location.begin.line, "\n");
+					log_file_warning(location.to_loc(), "\n");
 			} else if (str == "$error") {
 				if (sz > 0)
 					input_error("%s.\n", children[0]->str);
@@ -2315,17 +2215,10 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			}
 		} break;
 
-	case AST_BIND: {
-		// Read a bind construct. This should have one or more cells as children.
-		for (RTLIL::Binding *binding : genBindings())
-			current_module->add(binding);
-		break;
-	}
-
 	case AST_FCALL: {
 			if (str == "\\$anyconst" || str == "\\$anyseq" || str == "\\$allconst" || str == "\\$allseq")
 			{
-				string myid = stringf("%s$%d", str.c_str() + 1, autoidx++);
+				string myid = stringf("%s$%d", str.substr(1), ast_autoidx());
 				int width = width_hint;
 
 				if (GetSize(children) > 1)
@@ -2342,8 +2235,9 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				if (width <= 0)
 					input_error("Failed to detect width of %s!\n", RTLIL::unescape_id(str));
 
-				Cell *cell = current_module->addCell(myid, str.substr(1));
-				set_src_attr(cell, this);
+				IdString _type = current_module->twines().add(str.substr(1));
+				Cell *cell = current_module->addCell(myid, _type);
+				set_src(cell, this);
 				cell->parameters[ID::WIDTH] = width;
 
 				if (attributes.count(ID::reg)) {
@@ -2354,7 +2248,7 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 				}
 
 				Wire *wire = current_module->addWire(myid + "_wire", width);
-				set_src_attr(wire, this);
+				set_src(wire, this);
 				cell->setPort(ID::Y, wire);
 
 				is_signed = sign_hint;

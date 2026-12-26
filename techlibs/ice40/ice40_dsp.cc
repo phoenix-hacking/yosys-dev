@@ -18,17 +18,13 @@
  */
 
 #include "kernel/yosys.h"
-#include "kernel/sigtools.h"
+#include "techlibs/ice40/ice40_dsp.h"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-#include "techlibs/ice40/ice40_dsp_pm.h"
-
-void create_ice40_dsp(ice40_dsp_pm &pm)
+void create_ice40_dsp(Ice40Dsp &pm, const Ice40Dsp::Match &st)
 {
-	auto &st = pm.st_ice40_dsp;
-
 	log("Checking %s.%s for iCE40 DSP inference.\n", pm.module, st.mul);
 
 	log_debug("ffA:    %s\n", st.ffA ? st.ffA->name.unescape() : "--");
@@ -90,6 +86,9 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 	cell->setPort(ID::B, B);
 	cell->setPort(ID::C, CD.extract(16, 16));
 	cell->setPort(ID::D, CD.extract(0, 16));
+	pm.add_siguser(A, cell);
+	pm.add_siguser(B, cell);
+	pm.add_siguser(CD, cell);
 
 	cell->setParam(ID(A_REG), st.ffA ? State::S1 : State::S0);
 	cell->setParam(ID(B_REG), st.ffB ? State::S1 : State::S0);
@@ -132,25 +131,25 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 		cell->setPort(ID(CE), State::S1);
 		cell->setParam(ID(NEG_TRIGGER), st.clock_pol ? State::S0 : State::S1);
 
-		log("  clock: %s (%s)", log_signal(st.clock), st.clock_pol ? "posedge" : "negedge");
+		log("  clock: %s (%s)\n", log_signal(st.clock), st.clock_pol ? "posedge" : "negedge");
 
 		if (st.ffA)
-			log(" ffA:%s", st.ffA);
+			log(" ffA:%s\n", st.ffA);
 
 		if (st.ffB)
-			log(" ffB:%s", st.ffB);
+			log(" ffB:%s\n", st.ffB);
 
 		if (st.ffCD)
-			log(" ffCD:%s", st.ffCD);
+			log(" ffCD:%s\n", st.ffCD);
 
 		if (st.ffFJKG)
-			log(" ffFJKG:%s", st.ffFJKG);
+			log(" ffFJKG:%s\n", st.ffFJKG);
 
 		if (st.ffH)
-			log(" ffH:%s", st.ffH);
+			log(" ffH:%s\n", st.ffH);
 
 		if (st.ffO)
-			log(" ffO:%s", st.ffO);
+			log(" ffO:%s\n", st.ffO);
 
 		log("\n");
 	}
@@ -270,8 +269,9 @@ void create_ice40_dsp(ice40_dsp_pm &pm)
 	if (cell != st.mul)
 		pm.autoremove(st.mul);
 	else
-		pm.blacklist(st.mul);
+		pm.denylist(st.mul);
 	pm.autoremove(st.ffFJKG);
+	pm.autoremove(st.ffH);
 	pm.autoremove(st.add);
 }
 
@@ -311,8 +311,10 @@ struct Ice40DspPass : public Pass {
 		}
 		extra_args(args, argidx, design);
 
-		for (auto module : design->selected_modules())
-			ice40_dsp_pm(module, module->selected_cells()).run_ice40_dsp(create_ice40_dsp);
+		for (auto module : design->selected_modules()) {
+			MatchContext ctx(module);
+			Ice40Dsp(ctx, module->selected_cells()).run(create_ice40_dsp);
+		}
 	}
 } Ice40DspPass;
 

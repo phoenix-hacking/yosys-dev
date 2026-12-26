@@ -139,7 +139,14 @@ struct ArithTreeWorker {
 		// (x % 2**link) % 2**parent == x % 2**parent only when parent <= link.
 		// A link narrower than its consumer discards a carry that the wider
 		// consumer would otherwise see, so it must not be flattened away.
-		if (consumer != nullptr && GetSize(sig) < GetSize(consumer->getPort(ID::Y)))
+		if (consumer == nullptr || GetSize(sig) < GetSize(consumer->getPort(ID::Y)))
+			return nullptr;
+		SigSpec a = sigmap(consumer->getPort(ID::A));
+		SigSpec b = sigmap(consumer->getPort(ID::B));
+		if ((a == sig) == (b == sig))
+			return nullptr;
+		pool<SigBit> link_bits(sig.begin(), sig.end());
+		if (overlaps(a == sig ? b : a, link_bits))
 			return nullptr;
 		return consumer;
 	}
@@ -468,7 +475,7 @@ struct ArithTreePass : public Pass {
 				const std::string &v = args[++argidx];
 				if (v == "fa") { opt.strategy = CompressorTree::Strategy::FA_ONLY; }
 				else if (v == "42") { opt.strategy = CompressorTree::Strategy::PREFER_42; }
-				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -strategy '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-final" && argidx + 1 < args.size()) {
@@ -476,7 +483,7 @@ struct ArithTreePass : public Pass {
 				if (v == "auto") { opt.final_mode = CompressorTree::FinalMode::AUTO; }
 				else if (v == "ripple") { opt.final_mode = CompressorTree::FinalMode::RIPPLE; }
 				else if (v == "prefix") { opt.final_mode = CompressorTree::FinalMode::PREFIX; }
-				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v.c_str()); }
+				else { log_cmd_error("arith_tree: unknown -final '%s'\n", v); }
 				continue;
 			}
 			if (arg == "-no-fma") {

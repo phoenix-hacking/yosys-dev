@@ -17,10 +17,12 @@
  *
  */
 
+#include "kernel/rtlil.h"
 #include "kernel/yosys.h"
+#include "kernel/attributes/import_export.h"
+#include "kernel/attributes/transfer.h"
 #include "kernel/macc.h"
 #include "kernel/newcelltypes.h"
-#include "kernel/binding.h"
 #include "kernel/sigtools.h"
 #include "kernel/threading.h"
 #include "frontends/verilog/verilog_frontend.h"
@@ -35,293 +37,6 @@
 #include <sstream>
 
 YOSYS_NAMESPACE_BEGIN
-
-bool RTLIL::IdString::destruct_guard_ok = false;
-RTLIL::IdString::destruct_guard_t RTLIL::IdString::destruct_guard;
-std::vector<RTLIL::IdString::Storage> RTLIL::IdString::global_id_storage_;
-std::unordered_map<std::string_view, int> RTLIL::IdString::global_id_index_;
-std::unordered_map<int, RTLIL::IdString::AutoidxStorage> RTLIL::IdString::global_autoidx_id_storage_;
-std::unordered_map<int, int> RTLIL::IdString::global_refcount_storage_;
-std::vector<int> RTLIL::IdString::global_free_idx_list_;
-
-static void populate(std::string_view name)
-{
-	if (name[1] == '$') {
-		// Skip prepended '\'
-		name = name.substr(1);
-	}
-	RTLIL::IdString::global_id_index_.insert({name, GetSize(RTLIL::IdString::global_id_storage_)});
-	RTLIL::IdString::global_id_storage_.push_back({const_cast<char*>(name.data()), GetSize(name)});
-}
-
-void RTLIL::IdString::prepopulate()
-{
-	int size = static_cast<short>(RTLIL::StaticId::STATIC_ID_END);
-	global_id_storage_.reserve(size);
-	global_id_index_.reserve(size);
-	RTLIL::IdString::global_id_index_.insert({"", 0});
-	RTLIL::IdString::global_id_storage_.push_back({const_cast<char*>(""), 0});
-#define X(N) populate("\\" #N);
-#include "kernel/constids.inc"
-#undef X
-}
-
-static std::optional<int> parse_autoidx(std::string_view v)
-{
-	// autoidx values can never be <= 0, so there can never be a leading 0 digit.
-	if (v.empty() || v[0] == '0')
-		return std::nullopt;
-	for (char ch : v) {
-		if (ch < '0' || ch > '9')
-			return std::nullopt;
-	}
-	int p_autoidx;
-	if (std::from_chars(v.data(), v.data() + v.size(), p_autoidx).ec != std::errc())
-		return std::nullopt;
-	return p_autoidx;
-}
-
-int RTLIL::IdString::really_insert(std::string_view p, std::unordered_map<std::string_view, int>::iterator &it)
-{
-	ensure_prepopulated();
-
-	log_assert(p[0] == '$' || p[0] == '\\');
-	for (char ch : p)
-		if ((unsigned)ch <= (unsigned)' ')
-			log_error("Found control character or space (0x%02x) in string '%s' which is not allowed in RTLIL identifiers\n", ch, std::string(p).c_str());
-
-	if (p.substr(0, 6) == "$auto$") {
-		size_t autoidx_pos = p.find_last_of('$') + 1;
-		std::optional<int> p_autoidx = parse_autoidx(p.substr(autoidx_pos));
-		if (p_autoidx.has_value()) {
-			auto autoidx_it = global_autoidx_id_storage_.find(-*p_autoidx);
-			if (autoidx_it != global_autoidx_id_storage_.end() &&
-					p.substr(0, autoidx_pos) == *autoidx_it->second.prefix)
-				return -*p_autoidx;
-			// Ensure NEW_ID/NEW_ID_SUFFIX will not create collisions with the ID
-			// we're about to create.
-			autoidx.ensure_at_least(*p_autoidx + 1);
-		}
-	}
-
-	if (global_free_idx_list_.empty()) {
-		log_assert(global_id_storage_.size() < 0x40000000);
-		global_free_idx_list_.push_back(global_id_storage_.size());
-		global_id_storage_.push_back({nullptr, 0});
-	}
-
-	int idx = global_free_idx_list_.back();
-	global_free_idx_list_.pop_back();
-	char* buf = static_cast<char*>(malloc(p.size() + 1));
-	memcpy(buf, p.data(), p.size());
-	buf[p.size()] = 0;
-	global_id_storage_.at(idx) = {buf, GetSize(p)};
-	global_id_index_.insert(it, {std::string_view(buf, p.size()), idx});
-
-	if (yosys_xtrace) {
-		log("#X# New IdString '%s' with index %d.\n", global_id_storage_.at(idx).buf, idx);
-		log_backtrace("-X- ", yosys_xtrace-1);
-	}
-
-#ifdef YOSYS_XTRACE_GET_PUT
-	if (yosys_xtrace)
-		log("#X# GET-BY-NAME '%s' (index %d, refcount %u)\n", global_id_storage_.at(idx).buf, idx, refcount(idx));
-#endif
-	return idx;
-}
-
-static constexpr bool check_well_known_id_order()
-{
-	int size = sizeof(IdTable) / sizeof(IdTable[0]);
-	for (int i = 1; i < size; ++i)
-		if (IdTable[i - 1].name >= IdTable[i].name)
-			return false;
-	return true;
-}
-
-// Ensure the statically allocated IdStrings in kernel/constids.inc are unique
-// and in sorted ascii order, as required by the ID macro.
-static_assert(check_well_known_id_order());
-
-constexpr int STATIC_ID_END = static_cast<int>(RTLIL::StaticId::STATIC_ID_END);
-
-struct IdStringCollector {
-	IdStringCollector(std::vector<MonotonicFlag> &live_ids)
-			: live_ids(live_ids) {}
-
-	void trace(IdString id) {
-		if (id.index_ >= STATIC_ID_END)
-			live_ids[id.index_ - STATIC_ID_END].set();
-		else if (id.index_ < 0)
-			live_autoidx_ids.push_back(id.index_);
-	}
-	template <typename T> void trace(const T* v) {
-		trace(*v);
-	}
-	template <typename V> void trace(const std::vector<V> &v) {
-		for (const auto &element : v)
-			trace(element);
-	}
-	template <typename K> void trace(const pool<K> &p) {
-		for (const auto &element : p)
-			trace(element);
-	}
-	template <typename K, typename V> void trace(const dict<K, V> &d) {
-		for (const auto &[key, value] : d) {
-			trace(key);
-			trace(value);
-		}
-	}
-	template <typename K, typename V> void trace_keys(const dict<K, V> &d) {
-		for (const auto &[key, value] : d) {
-			trace(key);
-		}
-	}
-	template <typename K, typename V> void trace_values(const dict<K, V> &d) {
-		for (const auto &[key, value] : d) {
-			trace(value);
-		}
-	}
-	template <typename K> void trace(const idict<K> &d) {
-		for (const auto &element : d)
-			trace(element);
-	}
-
-	void trace(const RTLIL::Selection &selection_var) {
-		trace(selection_var.selected_modules);
-		trace(selection_var.selected_members);
-	}
-	void trace_named(const RTLIL::NamedObject &named) {
-		trace_keys(named.attributes);
-		trace(named.name);
-	}
-	void trace(const RTLIL::Wire &wire) {
-		trace_named(wire);
-		if (wire.known_driver())
-			trace(wire.driverPort());
-	}
-	void trace(const RTLIL::Cell &cell) {
-		trace_named(cell);
-		trace(cell.type);
-		trace_keys(cell.connections_);
-		trace_keys(cell.parameters);
-	}
-	void trace(const RTLIL::Memory &mem) {
-		trace_named(mem);
-	}
-	void trace(const RTLIL::Process &proc) {
-		trace_named(proc);
-		trace(proc.root_case);
-		trace(proc.syncs);
-	}
-	void trace(const RTLIL::CaseRule &rule) {
-		trace_keys(rule.attributes);
-		trace(rule.switches);
-	}
-	void trace(const RTLIL::SwitchRule &rule) {
-		trace_keys(rule.attributes);
-		trace(rule.cases);
-	}
-	void trace(const RTLIL::SyncRule &rule) {
-		trace(rule.mem_write_actions);
-	}
-	void trace(const RTLIL::MemWriteAction &action) {
-		trace_keys(action.attributes);
-		trace(action.memid);
-	}
-
-	std::vector<MonotonicFlag> &live_ids;
-	std::vector<int> live_autoidx_ids;
-};
-
-int64_t RTLIL::OwningIdString::gc_ns;
-int RTLIL::OwningIdString::gc_count;
-
-void RTLIL::OwningIdString::collect_garbage()
-{
-	int64_t start = PerformanceTimer::query();
-
-	int pool_size = 0;
-	for (auto &[idx, design] : *RTLIL::Design::get_all_designs())
-		for (RTLIL::Module *module : design->modules())
-			pool_size = std::max(pool_size, ThreadPool::work_pool_size(0, module->cells_size(), 1000));
-	ParallelDispatchThreadPool thread_pool(pool_size);
-
-	int size = GetSize(global_id_storage_);
-	std::vector<MonotonicFlag> live_ids(size - STATIC_ID_END);
-	std::vector<IdStringCollector> collectors;
-	int num_threads = thread_pool.num_threads();
-	collectors.reserve(num_threads);
-	for (int i = 0; i < num_threads; ++i)
-		collectors.emplace_back(live_ids);
-
-	for (auto &[idx, design] : *RTLIL::Design::get_all_designs()) {
-		for (RTLIL::Module *module : design->modules()) {
-			collectors[0].trace_named(*module);
-			ParallelDispatchThreadPool::Subpool subpool(thread_pool, ThreadPool::work_pool_size(0, module->cells_size(), 1000));
-			subpool.run([&collectors, module](const ParallelDispatchThreadPool::RunCtx &ctx) {
-				for (int i : ctx.item_range(module->cells_size()))
-					collectors[ctx.thread_num].trace(module->cell_at(i));
-				for (int i : ctx.item_range(module->wires_size()))
-					collectors[ctx.thread_num].trace(module->wire_at(i));
-			});
-			collectors[0].trace(module->avail_parameters);
-			collectors[0].trace_keys(module->parameter_default_values);
-			collectors[0].trace_values(module->memories);
-			collectors[0].trace_values(module->processes);
-		}
-		collectors[0].trace(design->selection_vars);
-	}
-
-	ShardedVector<int> free_ids(thread_pool);
-	thread_pool.run([&live_ids, size, &free_ids](const ParallelDispatchThreadPool::RunCtx &ctx) {
-		for (int i : ctx.item_range(size - STATIC_ID_END)) {
-			int index = i + STATIC_ID_END;
-			RTLIL::IdString::Storage &storage = global_id_storage_.at(index);
-			if (storage.buf == nullptr)
-				continue;
-			if (live_ids[i].load())
-				continue;
-			if (global_refcount_storage_.find(index) != global_refcount_storage_.end())
-				continue;
-			free_ids.insert(ctx, index);
-		}
-	});
-	for (int i : free_ids) {
-		RTLIL::IdString::Storage &storage = global_id_storage_.at(i);
-		if (yosys_xtrace) {
-			log("#X# Removed IdString '%s' with index %d.\n", storage.buf, i);
-			log_backtrace("-X- ", yosys_xtrace-1);
-		}
-
-		global_id_index_.erase(std::string_view(storage.buf, storage.size));
-		free(storage.buf);
-		storage = {nullptr, 0};
-		global_free_idx_list_.push_back(i);
-	}
-
-	std::unordered_set<int> live_autoidx_ids;
-	for (IdStringCollector &collector : collectors)
-		for (int id : collector.live_autoidx_ids)
-			live_autoidx_ids.insert(id);
-
-	for (auto it = global_autoidx_id_storage_.begin(); it != global_autoidx_id_storage_.end();) {
-		if (live_autoidx_ids.find(it->first) != live_autoidx_ids.end()) {
-			++it;
-			continue;
-		}
-		if (global_refcount_storage_.find(it->first) != global_refcount_storage_.end()) {
-			++it;
-			continue;
-		}
-		it = global_autoidx_id_storage_.erase(it);
-	}
-
-	int64_t time_ns = PerformanceTimer::query() - start;
-	Pass::subtract_from_current_runtime_ns(time_ns);
-	gc_ns += time_ns;
-	++gc_count;
-}
 
 dict<std::string, std::string> RTLIL::constpad;
 
@@ -924,115 +639,190 @@ RTLIL::Const RTLIL::Const::extract(int offset, int len, RTLIL::State padding) co
 }
 #undef check /* check(condition) for Const */
 
-bool RTLIL::AttrObject::has_attribute(RTLIL::IdString id) const
-{
-	return attributes.count(id);
-}
-
-void RTLIL::AttrObject::set_bool_attribute(RTLIL::IdString id, bool value)
+void RTLIL::Attributes::set_bool(ConstantPlainAttributeName name, bool value)
 {
 	if (value)
-		attributes[id] = RTLIL::Const(1);
+		entries_[name.id] = RTLIL::Const(1);
 	else
-		attributes.erase(id);
+		entries_.erase(name.id);
 }
 
-bool RTLIL::AttrObject::get_bool_attribute(RTLIL::IdString id) const
+bool RTLIL::Attributes::get_bool(ConstantPlainAttributeName name) const
 {
-	const auto it = attributes.find(id);
-	if (it == attributes.end())
-		return false;
-	return it->second.as_bool();
+	auto it = entries_.find(name.id);
+	return it != entries_.end() && it->second.as_bool();
 }
 
-void RTLIL::AttrObject::set_string_attribute(RTLIL::IdString id, string value)
+void RTLIL::Attributes::set_string(ConstantPlainAttributeName name, std::string value)
 {
 	if (value.empty())
-		attributes.erase(id);
+		entries_.erase(name.id);
 	else
-		attributes[id] = value;
+		entries_[name.id] = value;
 }
 
-string RTLIL::AttrObject::get_string_attribute(RTLIL::IdString id) const
+std::string RTLIL::Attributes::get_string(ConstantPlainAttributeName name) const
+{
+	auto it = entries_.find(name.id);
+	return it == entries_.end() ? std::string() : it->second.decode_string();
+}
+
+namespace {
+	template<typename F>
+	void walk_process_attr_objects(RTLIL::Process *process, F visit) {
+		visit(process);
+		for (auto *cs : process->case_rules()) {
+			visit(cs);
+			for (auto *sw : cs->switches)
+				visit(sw);
+		}
+		for (auto *sync : process->syncs)
+			for (auto &mwa : sync->mem_write_actions)
+				visit(&mwa);
+	}
+
+	template<typename F>
+	void walk_attr_objects(RTLIL::Design *design, F visit) {
+		for (auto &[_, module] : design->modules_) {
+			visit(module);
+			for (auto &[_, wire] : module->wires_)
+				visit(wire);
+			for (auto &[_, mem] : module->memories)
+				visit(mem);
+			for (auto &[_, cell] : module->cells_)
+				visit(cell);
+			for (auto &[_, process] : module->processes)
+				walk_process_attr_objects(process, visit);
+		}
+	}
+}
+
+
+size_t RTLIL::Design::gc_twines()
+{
+	int64_t start = PerformanceTimer::query();
+	pool<IdString> live;
+	auto root = [&](IdString ref) {
+		if (ref != IdString::Null)
+			live.insert(ref);
+	};
+	SrcPool::Marks live_srcs;
+
+	auto src_root = [&](SrcRef ref) {
+		if (ref != SrcRef::Null)
+			live_srcs.insert(ref);
+	};
+
+	walk_attr_objects(this, [&](const RTLIL::AttrObject *obj) {
+		for (auto &attr : plain_attribute_dict(obj->attributes))
+			root(attr.first);
+		src_root(obj->attributes.get_src());
+	});
+
+	for (auto &[_, module] : modules_)
+		for (auto &[_, process] : module->processes)
+			process->walk_specialized([&](const RTLIL::SpecializedAttributes &attributes) { src_root(attributes.get_src()); });
+
+	root(selected_active_module);
+
+	for (auto &[name, module] : modules_) {
+		root(name);
+		for (IdString port : module->ports)
+			root(port);
+		for (IdString param : module->avail_parameters)
+			root(param);
+		for (auto &[param, _] : module->parameter_default_values)
+			root(param);
+		for (auto &[name, _] : module->memories)
+			root(name);
+		for (auto &[name, _] : module->processes)
+			root(name);
+		for (auto &[name, wire] : module->wires_) {
+			root(name);
+			if (wire->known_driver())
+				root(wire->driverPort());
+		}
+		for (auto &[name, cell] : module->cells_) {
+			root(name);
+			root(cell->type);
+			for (auto &conn : cell->connections())
+				root(conn.first);
+			for (auto &param : cell->parameters)
+				root(param.first);
+		}
+		for (auto &[_, process] : module->processes) {
+			for (auto *sync : process->syncs) {
+				for (auto &mwa : sync->mem_write_actions)
+					root(mwa.memid);
+			}
+		}
+	}
+
+	auto root_selection = [&](const RTLIL::Selection &sel) {
+		for (IdString m : sel.selected_modules)
+			root(m);
+		for (auto &[m, members] : sel.selected_members) {
+			root(m);
+			for (IdString member : members)
+				root(member);
+		}
+	};
+
+	for (auto &[name, sel] : selection_vars) {
+		root(name);
+		root_selection(sel);
+	}
+
+	for (auto &sel : selection_stack)
+		root_selection(sel);
+
+	AST::attr_name_roots(this, root);
+
+	srcs_.gc(live_srcs);
+	srcs_.root_members(live_srcs, live);
+	size_t erased = twines_.gc(live);
+
+	int64_t time_ns = PerformanceTimer::query() - start;
+	Pass::subtract_from_current_runtime_ns(time_ns);
+	twine_gc_ns += time_ns;
+	++twine_gc_count;
+	return erased;
+}
+
+
+
+
+pool<std::string> RTLIL::Attributes::get_strpool(ConstantPlainAttributeName name) const
+{
+	auto it = entries_.find(name.id);
+	return it == entries_.end() ? pool<std::string>() : decode_strpool(it->second);
+}
+
+void RTLIL::Attributes::set_hdlname(const std::vector<std::string> &hierarchy)
 {
 	std::string value;
-	const auto it = attributes.find(id);
-	if (it != attributes.end())
-		value = it->second.decode_string();
-	return value;
-}
-
-void RTLIL::AttrObject::set_strpool_attribute(RTLIL::IdString id, const pool<string> &data)
-{
-	string attrval;
-	for (const auto &s : data) {
-		if (!attrval.empty())
-			attrval += "|";
-		attrval += s;
-	}
-	set_string_attribute(id, attrval);
-}
-
-void RTLIL::AttrObject::add_strpool_attribute(RTLIL::IdString id, const pool<string> &data)
-{
-	pool<string> union_data = get_strpool_attribute(id);
-	union_data.insert(data.begin(), data.end());
-	if (!union_data.empty())
-		set_strpool_attribute(id, union_data);
-}
-
-pool<string> RTLIL::AttrObject::get_strpool_attribute(RTLIL::IdString id) const
-{
-	pool<string> data;
-	if (attributes.count(id) != 0)
-		for (auto s : split_tokens(get_string_attribute(id), "|"))
-			data.insert(s);
-	return data;
-}
-
-void RTLIL::AttrObject::set_hdlname_attribute(const vector<string> &hierarchy)
-{
-	string attrval;
 	for (const auto &ident : hierarchy) {
-		if (!attrval.empty())
-			attrval += " ";
-		attrval += ident;
+		if (!value.empty())
+			value += " ";
+		value += ident;
 	}
-	set_string_attribute(ID::hdlname, attrval);
+	set_string(ID::hdlname, value);
 }
 
-vector<string> RTLIL::AttrObject::get_hdlname_attribute() const
+std::vector<std::string> RTLIL::Attributes::get_hdlname() const
 {
-	return split_tokens(get_string_attribute(ID::hdlname), " ");
+	return split_tokens(get_string(ID::hdlname), " ");
 }
 
-void RTLIL::AttrObject::set_intvec_attribute(RTLIL::IdString id, const vector<int> &data)
+void RTLIL::Attributes::set_intvec(ConstantPlainAttributeName name, const std::vector<int> &data)
 {
-	std::stringstream attrval;
-	for (auto &i : data) {
-		if (attrval.tellp() > 0)
-			attrval << " ";
-		attrval << i;
-	}
-	attributes[id] = RTLIL::Const(attrval.str());
+	entries_[name.id] = encode_intvec(data);
 }
 
-vector<int> RTLIL::AttrObject::get_intvec_attribute(RTLIL::IdString id) const
+std::vector<int> RTLIL::Attributes::get_intvec(ConstantPlainAttributeName name) const
 {
-	vector<int> data;
-	auto it = attributes.find(id);
-	if (it != attributes.end())
-		for (const auto &s : split_tokens(attributes.at(id).decode_string())) {
-			char *end = nullptr;
-			errno = 0;
-			long value = strtol(s.c_str(), &end, 10);
-			if (end != s.c_str() + s.size())
-				log_cmd_error("Literal for intvec attribute has invalid format");
-			if (errno == ERANGE || value < INT_MIN || value > INT_MAX)
-				log_cmd_error("Literal for intvec attribute is out of range");
-			data.push_back(value);
-		}
-	return data;
+	auto it = entries_.find(name.id);
+	return it == entries_.end() ? std::vector<int>() : decode_intvec(it->second);
 }
 
 bool RTLIL::Selection::boxed_module(RTLIL::IdString mod_name) const
@@ -1112,7 +902,7 @@ void RTLIL::Selection::optimize(RTLIL::Design *design)
 
 	del_list.clear();
 	for (auto mod_name : selected_modules) {
-		if (current_design->modules_.count(mod_name) == 0 || (!selects_boxes && boxed_module(mod_name)))
+		if (current_design->module(mod_name) == nullptr || (!selects_boxes && boxed_module(mod_name)))
 			del_list.push_back(mod_name);
 		selected_members.erase(mod_name);
 	}
@@ -1121,7 +911,7 @@ void RTLIL::Selection::optimize(RTLIL::Design *design)
 
 	del_list.clear();
 	for (auto &it : selected_members)
-		if (current_design->modules_.count(it.first) == 0 || (!selects_boxes && boxed_module(it.first)))
+		if (current_design->module(it.first) == nullptr || (!selects_boxes && boxed_module(it.first)))
 			del_list.push_back(it.first);
 	for (auto mod_name : del_list)
 		selected_members.erase(mod_name);
@@ -1129,7 +919,7 @@ void RTLIL::Selection::optimize(RTLIL::Design *design)
 	for (auto &it : selected_members) {
 		del_list.clear();
 		for (auto memb_name : it.second)
-			if (current_design->modules_[it.first]->count_id(memb_name) == 0)
+			if (current_design->module(it.first)->count_id(memb_name) == 0)
 				del_list.push_back(memb_name);
 		for (auto memb_name : del_list)
 			it.second.erase(memb_name);
@@ -1140,8 +930,8 @@ void RTLIL::Selection::optimize(RTLIL::Design *design)
 	for (auto &it : selected_members)
 		if (it.second.size() == 0)
 			del_list.push_back(it.first);
-		else if (it.second.size() == current_design->modules_[it.first]->wires_.size() + current_design->modules_[it.first]->memories.size() +
-				current_design->modules_[it.first]->cells_.size() + current_design->modules_[it.first]->processes.size())
+		else if (it.second.size() == current_design->module(it.first)->wires_.size() + current_design->module(it.first)->memories.size() +
+				current_design->module(it.first)->cells_.size() + current_design->module(it.first)->processes.size())
 			add_list.push_back(it.first);
 	for (auto mod_name : del_list)
 		selected_members.erase(mod_name);
@@ -1171,44 +961,53 @@ void RTLIL::Selection::clear()
 RTLIL::Design::Design()
   : verilog_defines (new define_map_t)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
-
 	refcount_modules_ = 0;
+	selected_active_module.clear();
 	push_full_selection();
-
-	RTLIL::Design::get_all_designs()->insert(std::pair<unsigned int, RTLIL::Design*>(hashidx_, this));
 }
 
 RTLIL::Design::~Design()
 {
 	for (auto &pr : modules_)
 		delete pr.second;
-	for (auto n : bindings_)
-		delete n;
-	RTLIL::Design::get_all_designs()->erase(hashidx_);
 }
 
-static std::map<unsigned int, RTLIL::Design*> all_designs;
-std::map<unsigned int, RTLIL::Design*> *RTLIL::Design::get_all_designs(void)
+void RTLIL::Design::reset()
 {
-	return &all_designs;
+	for (auto mod : modules().to_vector())
+		remove(mod);
+
+	selection_stack.clear();
+	selection_vars.clear();
+	selected_active_module.clear();
+
+	twines_.reset();
+	srcs_.reset();
+	hashidx_counter_ = HASHIDX_SEED;
+	wire_hashidx_counter_ = 0;
+	reset_verilog_state();
+	push_full_selection();
 }
 
-RTLIL::ObjRange<RTLIL::Module*> RTLIL::Design::modules()
+void RTLIL::Design::reset_verilog_state()
 {
-	return RTLIL::ObjRange<RTLIL::Module*>(&modules_, &refcount_modules_);
+	verilog_packages.clear();
+	verilog_globals.clear();
+	verilog_defines->clear();
 }
 
-RTLIL::Module *RTLIL::Design::module(RTLIL::IdString name)
+RTLIL::ObjRange<RTLIL::Module*, IdString> RTLIL::Design::modules()
 {
-	return modules_.count(name) ? modules_.at(name) : NULL;
+	return RTLIL::ObjRange<RTLIL::Module*, IdString>(&modules_, &refcount_modules_);
 }
 
-const RTLIL::Module *RTLIL::Design::module(RTLIL::IdString name) const
-{
-	return modules_.count(name) ? modules_.at(name) : NULL;
+const RTLIL::Module *RTLIL::Design::module(IdString id) const {
+	twines_.check_owned(id);
+	return modules_.count(id) ? modules_.at(id) : NULL;
+}
+RTLIL::Module *RTLIL::Design::module(IdString id) {
+	twines_.check_owned(id);
+	return modules_.count(id) ? modules_.at(id) : NULL;
 }
 
 RTLIL::Module *RTLIL::Design::top_module() const
@@ -1217,7 +1016,7 @@ RTLIL::Module *RTLIL::Design::top_module() const
 	int module_count = 0;
 
 	for (auto mod : selected_modules()) {
-		if (mod->get_bool_attribute(ID::top))
+		if (mod->attributes.get_bool(ID::top))
 			return mod;
 		module_count++;
 		module = mod;
@@ -1226,28 +1025,21 @@ RTLIL::Module *RTLIL::Design::top_module() const
 	return module_count == 1 ? module : nullptr;
 }
 
-void RTLIL::Design::add(RTLIL::Binding *binding)
-{
-	log_assert(binding != nullptr);
-	bindings_.push_back(binding);
-}
-
 RTLIL::Module *RTLIL::Design::addModule(RTLIL::IdString name)
 {
 	if (modules_.count(name) != 0)
-		log_error("Attempted to add new module named '%s', but a module by that name already exists\n", name);
+		log_error("Attempted to add new module named '%s', but a module by that name already exists\n", twines_.str(name));
 	log_assert(refcount_modules_ == 0);
 
-	RTLIL::Module *module = new RTLIL::Module;
+	RTLIL::Module *module = new RTLIL::Module(this);
 	modules_[name] = module;
-	module->design = this;
 	module->name = name;
 
 	for (auto mon : monitors)
 		mon->notify_module_add(module);
 
 	if (yosys_xtrace) {
-		log("#X# New Module: %s\n", module);
+		log("#X# New Module: %s\n", twines_.str(name));
 		log_backtrace("-X- ", yosys_xtrace-1);
 	}
 
@@ -1345,7 +1137,7 @@ void RTLIL::Design::rename(RTLIL::Module *module, RTLIL::IdString new_name)
 void RTLIL::Design::sort()
 {
 	scratchpad.sort();
-	modules_.sort(sort_by_id_str());
+	modules_.sort(sort_by_id_str(twines_));
 	for (auto &it : modules_)
 		it.second->sort();
 }
@@ -1353,7 +1145,7 @@ void RTLIL::Design::sort()
 void RTLIL::Design::sort_modules()
 {
 	scratchpad.sort();
-	modules_.sort(sort_by_id_str());
+	modules_.sort(sort_by_id_str(twines_));
 }
 
 void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool);
@@ -1369,7 +1161,6 @@ void RTLIL::Design::check()
 	for (auto &it : modules_) {
 		log_assert(this == it.second->design);
 		log_assert(it.first == it.second->name);
-		log_assert(!it.first.empty());
 		check_module(it.second, thread_pool);
 	}
 #endif
@@ -1385,7 +1176,24 @@ void RTLIL::Design::optimize()
 		it.second.optimize(this);
 }
 
-bool RTLIL::Design::selected_module(RTLIL::IdString mod_name) const
+void RTLIL::Design::clone_into(RTLIL::Design *dst) const
+{
+	log_assert(dst->modules_.empty());
+	dst->twines_ = twines_;
+	dst->srcs_.clone_from(srcs_);
+	for (auto it = modules_.rbegin(); it != modules_.rend(); ++it)
+		it->second->clone(dst);
+
+	dst->selection_stack = selection_stack;
+	for (auto &sel : dst->selection_stack)
+		sel.current_design = dst;
+	dst->selection_vars = selection_vars;
+	for (auto &[name, sel] : dst->selection_vars)
+		sel.current_design = dst;
+	dst->selected_active_module = selected_active_module;
+}
+
+bool RTLIL::Design::selected_module(IdString mod_name) const
 {
 	if (!selected_active_module.empty() && mod_name != selected_active_module)
 		return false;
@@ -1448,7 +1256,7 @@ void RTLIL::Design::pop_selection()
 std::string RTLIL::Design::to_rtlil_str(bool only_selected) const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_design(f, const_cast<RTLIL::Design*>(this), only_selected);
+	RTLIL_BACKEND::dump_design(f, const_cast<RTLIL::Design*>(this), only_selected, true, false, RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
 
@@ -1459,7 +1267,7 @@ std::vector<RTLIL::Module*> RTLIL::Design::selected_modules(RTLIL::SelectPartial
 	bool ignore_wb = (boxes & RTLIL::SB_INCL_WB) != 0;
 	std::vector<RTLIL::Module*> result;
 	result.reserve(modules_.size());
-	for (auto &it : modules_)
+	for (auto &it : modules_) {
 		if (selected_whole_module(it.first) || (include_partials && selected_module(it.first))) {
 			if (!(exclude_boxes && it.second->get_blackbox_attribute(ignore_wb)))
 				result.push_back(it.second);
@@ -1467,22 +1275,22 @@ std::vector<RTLIL::Module*> RTLIL::Design::selected_modules(RTLIL::SelectPartial
 				switch (boxes)
 				{
 				case RTLIL::SB_UNBOXED_WARN:
-					log_warning("Ignoring boxed module %s.\n", it.first.unescape());
+					log_warning("Ignoring boxed module %s.\n", it.second);
 					break;
 				case RTLIL::SB_EXCL_BB_WARN:
-					log_warning("Ignoring blackbox module %s.\n", it.first.unescape());
+					log_warning("Ignoring blackbox module %s.\n", it.second);
 					break;
 				case RTLIL::SB_UNBOXED_ERR:
-					log_error("Unsupported boxed module %s.\n", it.first.unescape());
+					log_error("Unsupported boxed module %s.\n", it.second);
 					break;
 				case RTLIL::SB_EXCL_BB_ERR:
-					log_error("Unsupported blackbox module %s.\n", it.first.unescape());
+					log_error("Unsupported blackbox module %s.\n", it.second);
 					break;
 				case RTLIL::SB_UNBOXED_CMDERR:
-					log_cmd_error("Unsupported boxed module %s.\n", it.first.unescape());
+					log_cmd_error("Unsupported boxed module %s.\n", it.second);
 					break;
 				case RTLIL::SB_EXCL_BB_CMDERR:
-					log_cmd_error("Unsupported blackbox module %s.\n", it.first.unescape());
+					log_cmd_error("Unsupported blackbox module %s.\n", it.second);
 					break;
 				default:
 					break;
@@ -1491,34 +1299,29 @@ std::vector<RTLIL::Module*> RTLIL::Design::selected_modules(RTLIL::SelectPartial
 			switch(partials)
 			{
 			case RTLIL::SELECT_WHOLE_WARN:
-				log_warning("Ignoring partially selected module %s.\n", it.first.unescape());
+				log_warning("Ignoring partially selected module %s.\n", it.second);
 				break;
 			case RTLIL::SELECT_WHOLE_ERR:
-				log_error("Unsupported partially selected module %s.\n", it.first.unescape());
+				log_error("Unsupported partially selected module %s.\n", it.second);
 				break;
 			case RTLIL::SELECT_WHOLE_CMDERR:
-				log_cmd_error("Unsupported partially selected module %s.\n", it.first.unescape());
+				log_cmd_error("Unsupported partially selected module %s.\n", it.second);
 				break;
 			default:
 				break;
 			}
 		}
+	}
 	return result;
 }
 
-RTLIL::Module::Module()
+RTLIL::Module::Module(RTLIL::Design *design)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
+	hashidx_ = design->next_hashidx();
 
-	design = nullptr;
+	this->design = design;
 	refcount_wires_ = 0;
 	refcount_cells_ = 0;
-
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Module::get_all_modules()->insert(std::pair<unsigned int, RTLIL::Module*>(hashidx_, this));
-#endif
 }
 
 RTLIL::Module::~Module()
@@ -1531,20 +1334,7 @@ RTLIL::Module::~Module()
 		delete pr.second;
 	for (auto &pr : processes)
 		delete pr.second;
-	for (auto binding : bindings_)
-		delete binding;
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Module::get_all_modules()->erase(hashidx_);
-#endif
 }
-
-#ifdef YOSYS_ENABLE_PYTHON
-static std::map<unsigned int, RTLIL::Module*> all_modules;
-std::map<unsigned int, RTLIL::Module*> *RTLIL::Module::get_all_modules(void)
-{
-	return &all_modules;
-}
-#endif
 
 void RTLIL::Module::makeblackbox()
 {
@@ -1569,7 +1359,7 @@ void RTLIL::Module::makeblackbox()
 	connections_.clear();
 
 	remove(delwires);
-	set_bool_attribute(ID::blackbox);
+	attributes.set_bool(ID::blackbox);
 }
 
 void RTLIL::Module::expand_interfaces(RTLIL::Design *, const dict<RTLIL::IdString, RTLIL::Module *> &)
@@ -1585,7 +1375,7 @@ bool RTLIL::Module::reprocess_if_necessary(RTLIL::Design *)
 RTLIL::IdString RTLIL::Module::derive(RTLIL::Design*, const dict<RTLIL::IdString, RTLIL::Const> &, bool mayfail)
 {
 	if (mayfail)
-		return RTLIL::IdString();
+		return IdString::Null;
 	log_error("Module `%s' is used with parameters but is not parametric!\n", name.unescape());
 }
 
@@ -1593,13 +1383,13 @@ RTLIL::IdString RTLIL::Module::derive(RTLIL::Design*, const dict<RTLIL::IdString
 RTLIL::IdString RTLIL::Module::derive(RTLIL::Design*, const dict<RTLIL::IdString, RTLIL::Const> &, const dict<RTLIL::IdString, RTLIL::Module*> &, const dict<RTLIL::IdString, RTLIL::IdString> &, bool mayfail)
 {
 	if (mayfail)
-		return RTLIL::IdString();
+		return IdString::Null;
 	log_error("Module `%s' is used with parameters but is not parametric!\n", name.unescape());
 }
 
 size_t RTLIL::Module::count_id(RTLIL::IdString id)
 {
-	return wires_.count(id) + memories.count(id) + cells_.count(id) + processes.count(id);
+	return wires_.count(id) + cells_.count(id) + memories.count(id) + processes.count(id);
 }
 
 #ifndef NDEBUG
@@ -1608,25 +1398,35 @@ namespace {
 	{
 		const RTLIL::Module *module;
 		RTLIL::Cell *cell;
-		pool<RTLIL::IdString> expected_params, expected_ports;
+		pool<IdString> expected_params;
+		pool<IdString> expected_ports;
 
 		InternalCellChecker(const RTLIL::Module *module, RTLIL::Cell *cell) : module(module), cell(cell) { }
 
-		void error(int linenr)
+		void error(int linenr, std::optional<std::string> error_msg = std::nullopt)
 		{
 			std::stringstream buf;
-			RTLIL_BACKEND::dump_cell(buf, "  ", cell);
+			RTLIL_BACKEND::dump_cell(buf, "  ", cell, cell->module->design);
 
-			log_error("Found error in internal cell %s%s%s (%s) at %s:%d:\n%s",
-					module ? module->name.c_str() : "", module ? "." : "",
-					cell->name.c_str(), cell->type.c_str(), __FILE__, linenr, buf.str().c_str());
+			std::string mod_name = module ? module->name.str() : std::string();
+			std::string cell_name = cell->name.unescape();
+			std::string cell_loc = stringf("%s%s%s (%s) at %s:%d:\n%s", mod_name, module ? "." : "",
+							   cell_name, cell->type.str(), __FILE__, linenr, buf.str());
+
+			if (error_msg) {
+				log_error("%s in internal cell %s\n", *error_msg, cell_loc);
+			} else {
+				log_error("Found error in internal cell %s\n", cell_loc);
+			}
 		}
 
 		int param(RTLIL::IdString name)
 		{
 			auto it = cell->parameters.find(name);
-			if (it == cell->parameters.end())
-				error(__LINE__);
+			if (it == cell->parameters.end()) {
+				std::string err = stringf("Expected to find parameter %s", cell->module->design->twines().str(name));
+				error(__LINE__, err);
+			}
 			expected_params.insert(name);
 			return it->second.as_int();
 		}
@@ -1665,10 +1465,14 @@ namespace {
 		void port(RTLIL::IdString name, int width)
 		{
 			auto it = cell->connections_.find(name);
-			if (it == cell->connections_.end())
-				error(__LINE__);
-			if (GetSize(it->second) != width)
-				error(__LINE__);
+			if (it == cell->connections_.end()) {
+				std::string err = stringf("Expected to find port %s", cell->module->design->twines().str(name));
+				error(__LINE__, err);
+			}
+			if (GetSize(it->second) != width) {
+				std::string err = stringf("Expected port to have width %d", width);
+				error(__LINE__, err);
+			}
 			expected_ports.insert(name);
 		}
 
@@ -1692,11 +1496,11 @@ namespace {
 
 		void check()
 		{
-			if (!cell->type.begins_with("$") || cell->type.begins_with("$__") || cell->type.begins_with("$paramod") || cell->type.begins_with("$fmcombine") ||
+			if (cell->type.isPublic() || cell->type.begins_with("$__") || cell->type.begins_with("$paramod") || cell->type.begins_with("$fmcombine") ||
 					cell->type.begins_with("$verific$") || cell->type.begins_with("$array:") || cell->type.begins_with("$extern:"))
 				return;
 
-			if (cell->type == ID($buf)) {
+			if (cell->type.in(ID($buf), ID($barrier))) {
 				port(ID::A, param(ID::WIDTH));
 				port(ID::Y, param(ID::WIDTH));
 				check_expected();
@@ -2573,18 +2377,26 @@ namespace {
 
 void RTLIL::Module::sort()
 {
-	wires_.sort(sort_by_id_str());
-	cells_.sort(sort_by_id_str());
-	parameter_default_values.sort(sort_by_id_str());
-	memories.sort(sort_by_id_str());
-	processes.sort(sort_by_id_str());
+	wires_.sort(sort_by_id_str(design->twines()));
+	cells_.sort(sort_by_id_str(design->twines()));
+	parameter_default_values.sort(sort_by_id_str(design->twines()));
+	memories.sort(sort_by_id_str(design->twines()));
+	processes.sort(sort_by_id_str(design->twines()));
 	for (auto &it : cells_)
 		it.second->sort();
 	for (auto &it : wires_)
-		it.second->attributes.sort(sort_by_id_str());
+		plain_attribute_dict(it.second->attributes).sort(sort_by_id_str(design->twines()));
 	for (auto &it : memories)
-		it.second->attributes.sort(sort_by_id_str());
+		plain_attribute_dict(it.second->attributes).sort(sort_by_id_str(design->twines()));
 }
+
+#ifndef NDEBUG
+static void check_id_keys(const dict<RTLIL::IdString, RTLIL::Const> &keyed)
+{
+	for (auto &it : keyed)
+		log_assert(!it.first.empty());
+}
+#endif
 
 void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool)
 {
@@ -2595,11 +2407,10 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 	pool<std::string> memory_strings;
 	for (auto &it : module->memories) {
 		log_assert(it.first == it.second->name);
-		log_assert(!it.first.empty());
+		log_assert(it.first != IdString::Null);
 		log_assert(it.second->width >= 0);
 		log_assert(it.second->size >= 0);
-		for (auto &it2 : it.second->attributes)
-			log_assert(!it2.first.empty());
+		check_id_keys(plain_attribute_dict(it.second->attributes));
 		memory_strings.insert(it.second->name.str());
 	}
 
@@ -2610,16 +2421,14 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 			auto it = *const_module->cells_.element(i);
 			log_assert(const_module == it.second->module);
 			log_assert(it.first == it.second->name);
-			log_assert(!it.first.empty());
+			log_assert(it.first != IdString::Null);
 			log_assert(!it.second->type.empty());
 			for (auto &it2 : it.second->connections()) {
-				log_assert(!it2.first.empty());
+				log_assert(it2.first != IdString::Null);
 				it2.second.check(const_module);
 			}
-			for (auto &it2 : it.second->attributes)
-				log_assert(!it2.first.empty());
-			for (auto &it2 : it.second->parameters)
-				log_assert(!it2.first.empty());
+			check_id_keys(plain_attribute_dict(it.second->attributes));
+			check_id_keys(it.second->parameters);
 			InternalCellChecker checker(const_module, it.second);
 			checker.check();
 			if (it.second->has_memid()) {
@@ -2629,7 +2438,7 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 				log_assert(!memory_strings.count(memid));
 				memids.insert(ctx, std::move(memid));
 			}
-			auto cell_mod = const_module->design->module(it.first);
+			auto cell_mod = const_module->design->module(it.second->name);
 			if (cell_mod != nullptr) {
 				// assertion check below to make sure that there are no
 				// cases where a cell has a blackbox attribute since
@@ -2649,14 +2458,13 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 			auto it = *const_module->wires_.element(i);
 			log_assert(const_module == it.second->module);
 			log_assert(it.first == it.second->name);
-			log_assert(!it.first.empty());
+			log_assert(it.first != IdString::Null);
 			log_assert(it.second->width >= 0);
 			log_assert(it.second->port_id >= 0);
-			for (auto &it2 : it.second->attributes)
-				log_assert(!it2.first.empty());
+			check_id_keys(plain_attribute_dict(it.second->attributes));
 			if (it.second->port_id) {
 				log_assert(GetSize(const_module->ports) >= it.second->port_id);
-				log_assert(const_module->ports.at(it.second->port_id-1) == it.first);
+				log_assert(const_module->ports.at(it.second->port_id-1) == it.second->name);
 				log_assert(it.second->port_input || it.second->port_output);
 				log_assert(it.second->port_id <= GetSize(ports_declared));
 				bool previously_declared = ports_declared[it.second->port_id-1].set_and_return_old();
@@ -2673,7 +2481,7 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 
 	for (auto &it : module->processes) {
 		log_assert(it.first == it.second->name);
-		log_assert(!it.first.empty());
+		log_assert(it.first != IdString::Null);
 		log_assert(it.second->root_case.compare.empty());
 		std::vector<RTLIL::CaseRule*> all_cases = {&it.second->root_case};
 		for (size_t i = 0; i < all_cases.size(); i++) {
@@ -2711,8 +2519,7 @@ void check_module(RTLIL::Module *module, ParallelDispatchThreadPool &thread_pool
 		it.second.check(module);
 	}
 
-	for (auto &it : module->attributes)
-		log_assert(!it.first.empty());
+	check_id_keys(plain_attribute_dict(module->attributes));
 #endif
 }
 
@@ -2732,49 +2539,86 @@ void RTLIL::Module::cloneInto(RTLIL::Module *new_mod) const
 	log_assert(new_mod->refcount_wires_ == 0);
 	log_assert(new_mod->refcount_cells_ == 0);
 
-	new_mod->avail_parameters = avail_parameters;
-	new_mod->parameter_default_values = parameter_default_values;
+	TwinePool &dst_twines = new_mod->twines();
 
-	for (auto &conn : connections_)
+	new_mod->avail_parameters.clear();
+	for (IdString param : avail_parameters)
+		new_mod->avail_parameters(dst_twines.copy_from(design->twines(), param));
+	new_mod->parameter_default_values.clear();
+	for (auto &it : parameter_default_values)
+		new_mod->parameter_default_values[dst_twines.copy_from(design->twines(), it.first)] = it.second;
+
+	for (auto &conn : connections())
 		new_mod->connect(conn);
 
-	for (auto &attr : attributes)
-		new_mod->attributes[attr.first] = attr.second;
+	copy_attributes(new_mod, this);
 
-	for (auto &it : wires_)
-		new_mod->addWire(it.first, it.second);
+	dict<RTLIL::Wire*, RTLIL::Wire*> wire_map;
 
-	for (auto &it : memories)
-		new_mod->addMemory(it.first, it.second);
+	for (auto it = wires_.rbegin(); it != wires_.rend(); ++it) {
+		IdString dst_id = dst_twines.copy_from(design->twines(), it->first);
+		wire_map[it->second] = new_mod->addWire(dst_id, it->second);
+	}
 
-	for (auto &it : cells_)
-		new_mod->addCell(it.first, it.second);
+	for (auto it = memories.rbegin(); it != memories.rend(); ++it) {
+		IdString dst_id = dst_twines.copy_from(design->twines(), it->first);
+		new_mod->addMemory(dst_id, it->second);
+	}
 
-	for (auto &it : processes)
-		new_mod->addProcess(it.first, it.second);
+	for (auto it = cells_.rbegin(); it != cells_.rend(); ++it) {
+		IdString dst_id = dst_twines.copy_from(design->twines(), it->first);
+		new_mod->addCell(dst_id, it->second);
+	}
+
+	for (auto it = processes.rbegin(); it != processes.rend(); ++it) {
+		IdString dst_id = dst_twines.copy_from(design->twines(), it->first);
+		new_mod->addProcess(dst_id, it->second);
+	}
 
 	struct RewriteSigSpecWorker
 	{
-		RTLIL::Module *mod;
+		const dict<RTLIL::Wire*, RTLIL::Wire*> &wire_map;
+		const RTLIL::Module *new_mod;
 		void operator()(RTLIL::SigSpec &sig)
 		{
 			sig.rewrite_wires([this](RTLIL::Wire *&wire) {
-				wire = mod->wires_.at(wire->name);
+				auto it = wire_map.find(wire);
+				if (it != wire_map.end())
+					wire = it->second;
+				else
+					log_assert(wire->module == new_mod);
 			});
 		}
 	};
 
-	RewriteSigSpecWorker rewriteSigSpecWorker;
-	rewriteSigSpecWorker.mod = new_mod;
+	RewriteSigSpecWorker rewriteSigSpecWorker{wire_map, new_mod};
 	new_mod->rewrite_sigspecs(rewriteSigSpecWorker);
 	new_mod->fixup_ports();
 }
 
 RTLIL::Module *RTLIL::Module::clone() const
 {
-	RTLIL::Module *new_mod = new RTLIL::Module;
+	RTLIL::Module *new_mod = new RTLIL::Module(design);
 	new_mod->name = name;
 	cloneInto(new_mod);
+	return new_mod;
+}
+
+RTLIL::Module *RTLIL::Module::clone(RTLIL::Design *dst) const
+{
+	RTLIL::Module *new_mod = new RTLIL::Module(dst);
+	new_mod->name = dst->twines().copy_from(design->twines(), name);
+	cloneInto(new_mod);
+	dst->add(new_mod);
+	return new_mod;
+}
+
+RTLIL::Module *RTLIL::Module::clone(RTLIL::Design *dst, IdString target_name) const
+{
+	RTLIL::Module *new_mod = new RTLIL::Module(dst);
+	new_mod->name = target_name;
+	cloneInto(new_mod);
+	dst->add(new_mod);
 	return new_mod;
 }
 
@@ -2852,50 +2696,45 @@ std::vector<RTLIL::Process*> RTLIL::Module::selected_processes() const
 	return result;
 }
 
-std::vector<RTLIL::NamedObject*> RTLIL::Module::selected_members() const
+std::vector<RTLIL::SelectedMember> RTLIL::Module::selected_members() const
 {
-	std::vector<RTLIL::NamedObject*> result;
-	auto cells = selected_cells();
-	auto memories = selected_memories();
-	auto wires = selected_wires();
-	auto processes = selected_processes();
-	result.insert(result.end(), cells.begin(), cells.end());
-	result.insert(result.end(), memories.begin(), memories.end());
-	result.insert(result.end(), wires.begin(), wires.end());
-	result.insert(result.end(), processes.begin(), processes.end());
+	std::vector<RTLIL::SelectedMember> result;
+	for (auto cell : selected_cells())
+		result.push_back({cell, cell->name});
+	for (auto memory : selected_memories())
+		result.push_back({memory, memory->name});
+	for (auto wire : selected_wires())
+		result.push_back({wire, wire->name});
+	for (auto process : selected_processes())
+		result.push_back({process, process->name});
 	return result;
 }
 
 void RTLIL::Module::add(RTLIL::Wire *wire)
 {
-	log_assert(!wire->name.empty());
-	log_assert(count_id(wire->name) == 0);
+	log_assert(wire->name != IdString::Null);
+	IdString id = wire->name;
+	log_assert(count_id(id) == 0);
 	log_assert(refcount_wires_ == 0);
-	wires_[wire->name] = wire;
+	wires_[id] = wire;
 	wire->module = this;
 }
 
 void RTLIL::Module::add(RTLIL::Cell *cell)
 {
-	log_assert(!cell->name.empty());
-	log_assert(count_id(cell->name) == 0);
+	log_assert(cell->name != IdString::Null);
+	IdString id = cell->name;
+	log_assert(count_id(id) == 0);
 	log_assert(refcount_cells_ == 0);
-	cells_[cell->name] = cell;
+	cells_[id] = cell;
 	cell->module = this;
 }
 
 void RTLIL::Module::add(RTLIL::Process *process)
 {
-	log_assert(!process->name.empty());
+	log_assert(process->name != IdString::Null);
 	log_assert(count_id(process->name) == 0);
 	processes[process->name] = process;
-	process->module = this;
-}
-
-void RTLIL::Module::add(RTLIL::Binding *binding)
-{
-	log_assert(binding != nullptr);
-	bindings_.push_back(binding);
 }
 
 void RTLIL::Module::remove(const pool<RTLIL::Wire*> &wires)
@@ -2912,7 +2751,7 @@ void RTLIL::Module::remove(const pool<RTLIL::Wire*> &wires)
 		void operator()(RTLIL::SigSpec &sig) {
 			sig.rewrite_wires([this](RTLIL::Wire *&wire) {
 				if (wires_p->count(wire))
-					wire = module->addWire(stringf("$delete_wire$%d", autoidx++), wire->width);
+					wire = module->addWire(stringf("$delete_wire$%d", module->twines().next_autoidx()), wire->width);
 			});
 		}
 
@@ -2937,8 +2776,10 @@ void RTLIL::Module::remove(const pool<RTLIL::Wire*> &wires)
 	}
 
 	for (auto &it : wires) {
-		log_assert(wires_.count(it->name) != 0);
-		wires_.erase(it->name);
+		log_assert(it->name != IdString::Null);
+		IdString id = it->name;
+		log_assert(wires_.count(id) != 0);
+		wires_.erase(id);
 		delete it;
 	}
 }
@@ -2952,8 +2793,8 @@ void RTLIL::Module::remove(RTLIL::Cell *cell)
 	log_assert(refcount_cells_ == 0);
 	cells_.erase(cell->name);
 	if (design && design->flagBufferedNormalized && buf_norm_cell_queue.count(cell)) {
-		cell->type.clear();
-		cell->name.clear();
+		cell->type = IdString::Null;
+		cell->name = IdString::Null;
 		pending_deleted_cells.insert(cell);
 	} else {
 		delete cell;
@@ -2976,61 +2817,65 @@ void RTLIL::Module::remove(RTLIL::Process *process)
 
 void RTLIL::Module::rename(RTLIL::Wire *wire, RTLIL::IdString new_name)
 {
-	log_assert(wires_[wire->name] == wire);
+	log_assert(wire->name != IdString::Null);
+	IdString old_id = wire->name;
+	log_assert(wires_[old_id] == wire);
 	log_assert(refcount_wires_ == 0);
-	wires_.erase(wire->name);
+	wires_.erase(old_id);
 	wire->name = new_name;
 	add(wire);
 }
 
 void RTLIL::Module::rename(RTLIL::Cell *cell, RTLIL::IdString new_name)
 {
-	log_assert(cells_[cell->name] == cell);
-	log_assert(refcount_wires_ == 0);
-	cells_.erase(cell->name);
+	log_assert(cell->name != IdString::Null);
+	IdString old_id = cell->name;
+	log_assert(cells_[old_id] == cell);
+	log_assert(refcount_cells_ == 0);
+	cells_.erase(old_id);
 	cell->name = new_name;
 	add(cell);
 }
 
 void RTLIL::Module::rename(RTLIL::IdString old_name, RTLIL::IdString new_name)
 {
-	log_assert(count_id(old_name) != 0);
-	if (wires_.count(old_name))
-		rename(wires_.at(old_name), new_name);
-	else if (cells_.count(old_name))
-		rename(cells_.at(old_name), new_name);
+	IdString old_id = old_name;
+	if (old_id != IdString::Null && wires_.count(old_id))
+		rename(wires_.at(old_id), new_name);
+	else if (old_id != IdString::Null && cells_.count(old_id))
+		rename(cells_.at(old_id), new_name);
 	else
 		log_abort();
 }
 
 void RTLIL::Module::swap_names(RTLIL::Wire *w1, RTLIL::Wire *w2)
 {
-	log_assert(wires_[w1->name] == w1);
-	log_assert(wires_[w2->name] == w2);
+	log_assert(w1->name != IdString::Null);
+	log_assert(w2->name != IdString::Null);
+	IdString id1 = w1->name;
+	IdString id2 = w2->name;
+	log_assert(wires_[id1] == w1);
+	log_assert(wires_[id2] == w2);
 	log_assert(refcount_wires_ == 0);
 
-	wires_.erase(w1->name);
-	wires_.erase(w2->name);
-
-	std::swap(w1->name, w2->name);
-
-	wires_[w1->name] = w1;
-	wires_[w2->name] = w2;
+	wires_[id1] = w2;
+	wires_[id2] = w1;
+	swap(w1->name, w2->name);
 }
 
 void RTLIL::Module::swap_names(RTLIL::Cell *c1, RTLIL::Cell *c2)
 {
-	log_assert(cells_[c1->name] == c1);
-	log_assert(cells_[c2->name] == c2);
+	log_assert(c1->name != IdString::Null);
+	log_assert(c2->name != IdString::Null);
+	IdString id1 = c1->name;
+	IdString id2 = c2->name;
+	log_assert(cells_[id1] == c1);
+	log_assert(cells_[id2] == c2);
 	log_assert(refcount_cells_ == 0);
 
-	cells_.erase(c1->name);
-	cells_.erase(c2->name);
-
-	std::swap(c1->name, c2->name);
-
-	cells_[c1->name] = c1;
-	cells_[c2->name] = c2;
+	cells_[id1] = c2;
+	cells_[id2] = c1;
+	swap(c1->name, c2->name);
 }
 
 RTLIL::IdString RTLIL::Module::uniquify(RTLIL::IdString name)
@@ -3039,7 +2884,7 @@ RTLIL::IdString RTLIL::Module::uniquify(RTLIL::IdString name)
 	return uniquify(name, index);
 }
 
-RTLIL::IdString RTLIL::Module::uniquify(RTLIL::IdString name, int &index)
+IdString RTLIL::Module::uniquify(IdString name, int &index)
 {
 	if (index == 0) {
 		if (count_id(name) == 0)
@@ -3048,7 +2893,7 @@ RTLIL::IdString RTLIL::Module::uniquify(RTLIL::IdString name, int &index)
 	}
 
 	while (1) {
-		RTLIL::IdString new_name = stringf("%s_%d", name, index);
+		IdString new_name = design->twines().add(TwineSpec::Suffix{name, stringf("_%d", index)});
 		if (count_id(new_name) == 0)
 			return new_name;
 		index++;
@@ -3154,97 +2999,144 @@ void RTLIL::Module::fixup_ports()
 	}
 }
 
+void RTLIL::copy_attr_dict(dict<IdString, RTLIL::Const> &dst,
+		const dict<IdString, RTLIL::Const> &src,
+		const RTLIL::Design *src_design, RTLIL::Design *dst_design)
+{
+	if (!src_design || !dst_design || src_design == dst_design) {
+		dst = src;
+		return;
+	}
+	dict<IdString, RTLIL::Const> translated;
+	for (int i = GetSize(src) - 1; i >= 0; i--) {
+		auto &it = *src.element(i);
+		translated[dst_design->twines().copy_from(src_design->twines(), it.first)] = it.second;
+	}
+	dst = std::move(translated);
+}
+
 RTLIL::Wire *RTLIL::Module::addWire(RTLIL::IdString name, int width)
 {
+	log_assert(design);
 	log_assert(width >= 0 && width < RTLIL::WIDTH_LIMIT);
-	RTLIL::Wire *wire = new RTLIL::Wire;
-	wire->name = std::move(name);
-	wire->width = width;
+	RTLIL::Wire *wire = new RTLIL::Wire(this, width);
+	wire->name = name;
 	add(wire);
 	return wire;
 }
 
-RTLIL::Wire *RTLIL::Module::addWire(RTLIL::IdString name, const RTLIL::Wire *other)
+RTLIL::Wire *RTLIL::Module::addWire(IdString name, const RTLIL::Wire *other)
 {
-	RTLIL::Wire *wire = addWire(std::move(name));
-	wire->width = other->width;
+	RTLIL::Wire *wire = addWire(name, other->width);
 	wire->start_offset = other->start_offset;
 	wire->port_id = other->port_id;
 	wire->port_input = other->port_input;
 	wire->port_output = other->port_output;
 	wire->upto = other->upto;
 	wire->is_signed = other->is_signed;
-	wire->attributes = other->attributes;
+	copy_attributes(wire, other);
 	return wire;
 }
 
-RTLIL::Cell *RTLIL::Module::addCell(RTLIL::IdString name, RTLIL::IdString type)
+RTLIL::Cell *RTLIL::Module::addCell(IdString name, IdString type)
 {
-	RTLIL::Cell *cell = new RTLIL::Cell;
-	cell->name = std::move(name);
+	log_assert(design);
+	RTLIL::Cell *cell = new RTLIL::Cell(this);
 	cell->type = type;
+	cell->name = name;
 	add(cell);
 	return cell;
 }
 
-RTLIL::Cell *RTLIL::Module::addCell(RTLIL::IdString name, const RTLIL::Cell *other)
+RTLIL::Cell *RTLIL::Module::addCell(IdString name, const RTLIL::Cell *other)
 {
-	RTLIL::Cell *cell = addCell(std::move(name), other->type);
-	cell->connections_ = other->connections_;
-	cell->parameters = other->parameters;
-	cell->attributes = other->attributes;
+	const RTLIL::Design *src_design = other->module ? other->module->design : nullptr;
+	bool cross_pool = src_design && this->design && src_design != this->design;
+
+	IdString type = other->type.ref();
+	if (cross_pool)
+		type = twines().copy_from(src_design->twines(), other->type.ref());
+
+	RTLIL::Cell *cell = addCell(name, type);
+	RTLIL::copy_attr_dict(cell->parameters, other->parameters, src_design, this->design);
+	copy_attributes(cell, other);
+
+	if (!cross_pool)
+		cell->connections_ = other->connections_;
+	else
+		for (int i = GetSize(other->connections_) - 1; i >= 0; i--) {
+			auto &c = *other->connections_.element(i);
+			cell->connections_[twines().copy_from(src_design->twines(), c.first)] = c.second;
+		}
 	return cell;
 }
 
-RTLIL::Memory *RTLIL::Module::addMemory(RTLIL::IdString name)
+RTLIL::Memory *RTLIL::Module::addMemory(IdString name)
 {
-	RTLIL::Memory *mem = new RTLIL::Memory;
-	mem->name = std::move(name);
-	memories[mem->name] = mem;
+	log_assert(design);
+	RTLIL::Memory *mem = new RTLIL::Memory(this);
+	mem->name = name;
+	memories[name] = mem;
 	return mem;
 }
 
-RTLIL::Memory *RTLIL::Module::addMemory(RTLIL::IdString name, const RTLIL::Memory *other)
+RTLIL::Memory *RTLIL::Module::addMemory(IdString name, const RTLIL::Memory *other)
 {
-	RTLIL::Memory *mem = new RTLIL::Memory;
-	mem->name = std::move(name);
+	log_assert(design);
+	RTLIL::Memory *mem = new RTLIL::Memory(this);
+	mem->name = name;
 	mem->width = other->width;
 	mem->start_offset = other->start_offset;
 	mem->size = other->size;
-	mem->attributes = other->attributes;
-	memories[mem->name] = mem;
+	copy_attributes(mem, other);
+	memories[name] = mem;
 	return mem;
 }
 
-RTLIL::Process *RTLIL::Module::addProcess(RTLIL::IdString name)
+RTLIL::Process *RTLIL::Module::addProcess(IdString name)
 {
-	RTLIL::Process *proc = new RTLIL::Process;
-	proc->name = std::move(name);
+	log_assert(design);
+	RTLIL::Process *proc = new RTLIL::Process(this);
+	proc->name = name;
 	add(proc);
 	return proc;
 }
 
 RTLIL::Process *RTLIL::Module::addProcess(RTLIL::IdString name, const RTLIL::Process *other)
 {
-	RTLIL::Process *proc = other->clone();
-	proc->name = std::move(name);
+	log_assert(design);
+	RTLIL::Process *proc = other->clone(this);
+	proc->name = name;
+	const RTLIL::Design *src_design = other->module ? other->module->design : nullptr;
+	if (src_design && src_design != design) {
+		walk_process_attr_objects(proc, [&](RTLIL::AttrObject *obj) {
+			copy_attributes({this, obj}, {other->module, obj});
+		});
+		proc->walk_specialized([&](RTLIL::SpecializedAttributes &attributes) {
+			attributes.set_src(src_pool(design).copy_from(src_pool(src_design), attributes.get_src()));
+		});
+		for (auto *sync : proc->syncs)
+			for (auto &mwa : sync->mem_write_actions)
+				mwa.memid = design->twines().copy_from(src_design->twines(), mwa.memid);
+	}
 	add(proc);
 	return proc;
 }
 
 #define DEF_METHOD(_func, _y_size, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, bool is_signed, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, bool is_signed, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);           \
 		cell->parameters[ID::A_SIGNED] = is_signed;         \
 		cell->parameters[ID::A_WIDTH] = sig_a.size();       \
 		cell->parameters[ID::Y_WIDTH] = sig_y.size();       \
 		cell->setPort(ID::A, sig_a);                        \
 		cell->setPort(ID::Y, sig_y);                        \
-		cell->set_src_attribute(src);                       \
+		cell->attributes.set_src(src);                      \
 		return cell;                                        \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, bool is_signed, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _y_size);    \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, bool is_signed, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _y_size);      \
+		sig_y->attributes.set_src(src);                     \
 		add ## _func(name, sig_a, sig_y, is_signed, src);   \
 		return sig_y;                                       \
 	}
@@ -3260,24 +3152,26 @@ DEF_METHOD(LogicNot,   1, ID($logic_not))
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _y_size, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, bool /* is_signed */, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, bool /* is_signed */, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);           \
 		cell->parameters[ID::WIDTH] = sig_a.size();         \
 		cell->setPort(ID::A, sig_a);                        \
 		cell->setPort(ID::Y, sig_y);                        \
-		cell->set_src_attribute(src);                       \
+		cell->attributes.set_src(src);                      \
 		return cell;                                        \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, bool is_signed, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _y_size);    \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, bool is_signed, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _y_size);      \
+		sig_y->attributes.set_src(src);                     \
 		add ## _func(name, sig_a, sig_y, is_signed, src);   \
 		return sig_y;                                       \
 	}
-DEF_METHOD(Buf, sig_a.size(), ID($buf))
+DEF_METHOD(Buf,     sig_a.size(), ID($buf))
+DEF_METHOD(Barrier, sig_a.size(), ID($barrier))
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _y_size, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);           \
 		cell->parameters[ID::A_SIGNED] = is_signed;         \
 		cell->parameters[ID::B_SIGNED] = is_signed;         \
@@ -3287,11 +3181,12 @@ DEF_METHOD(Buf, sig_a.size(), ID($buf))
 		cell->setPort(ID::A, sig_a);                        \
 		cell->setPort(ID::B, sig_b);                        \
 		cell->setPort(ID::Y, sig_y);                        \
-		cell->set_src_attribute(src);                       \
+		cell->attributes.set_src(src);                      \
 		return cell;                                        \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _y_size);         \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _y_size);           \
+		sig_y->attributes.set_src(src);                          \
 		add ## _func(name, sig_a, sig_b, sig_y, is_signed, src); \
 		return sig_y;                                            \
 	}
@@ -3320,7 +3215,7 @@ DEF_METHOD(LogicOr,  1, ID($logic_or))
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _y_size, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);           \
 		cell->parameters[ID::A_SIGNED] = is_signed;         \
 		cell->parameters[ID::B_SIGNED] = false;             \
@@ -3330,11 +3225,12 @@ DEF_METHOD(LogicOr,  1, ID($logic_or))
 		cell->setPort(ID::A, sig_a);                        \
 		cell->setPort(ID::B, sig_b);                        \
 		cell->setPort(ID::Y, sig_y);                        \
-		cell->set_src_attribute(src);                       \
+		cell->attributes.set_src(src);                      \
 		return cell;                                        \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _y_size);         \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _y_size);           \
+		sig_y->attributes.set_src(src);                          \
 		add ## _func(name, sig_a, sig_b, sig_y, is_signed, src); \
 		return sig_y;                                            \
 	}
@@ -3345,7 +3241,7 @@ DEF_METHOD(Sshr,     sig_a.size(), ID($sshr))
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _y_size, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool is_signed, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);           \
 		cell->parameters[ID::A_SIGNED] = false;             \
 		cell->parameters[ID::B_SIGNED] = is_signed;         \
@@ -3355,11 +3251,12 @@ DEF_METHOD(Sshr,     sig_a.size(), ID($sshr))
 		cell->setPort(ID::A, sig_a);                        \
 		cell->setPort(ID::B, sig_b);                        \
 		cell->setPort(ID::Y, sig_y);                        \
-		cell->set_src_attribute(src);                       \
+		cell->attributes.set_src(src);                      \
 		return cell;                                        \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _y_size);         \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, bool is_signed, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _y_size);           \
+		sig_y->attributes.set_src(src);                          \
 		add ## _func(name, sig_a, sig_b, sig_y, is_signed, src); \
 		return sig_y;                                            \
 	}
@@ -3367,7 +3264,7 @@ DEF_METHOD(Shiftx,      sig_a.size(), ID($shiftx))
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _type, _pmux) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_y, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_y, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);                 \
 		cell->parameters[ID::WIDTH] = sig_a.size();               \
 		if (_pmux) cell->parameters[ID::S_WIDTH] = sig_s.size();  \
@@ -3375,11 +3272,12 @@ DEF_METHOD(Shiftx,      sig_a.size(), ID($shiftx))
 		cell->setPort(ID::B, sig_b);                              \
 		cell->setPort(ID::S, sig_s);                              \
 		cell->setPort(ID::Y, sig_y);                              \
-		cell->set_src_attribute(src);                             \
+		cell->attributes.set_src(src);                            \
 		return cell;                                              \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_s, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, sig_a.size());     \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_s, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, sig_a.size());       \
+		sig_y->attributes.set_src(src);                           \
 		add ## _func(name, sig_a, sig_b, sig_s, sig_y, src);      \
 		return sig_y;                                             \
 	}
@@ -3389,18 +3287,19 @@ DEF_METHOD(Pmux,     ID($pmux),       1)
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _type, _demux) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_y, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_y, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);                 \
 		cell->parameters[ID::WIDTH] = _demux ? sig_a.size() : sig_y.size(); \
 		cell->parameters[ID::S_WIDTH] = sig_s.size();             \
 		cell->setPort(ID::A, sig_a);                              \
 		cell->setPort(ID::S, sig_s);                              \
 		cell->setPort(ID::Y, sig_y);                              \
-		cell->set_src_attribute(src);                             \
+		cell->attributes.set_src(src);                            \
 		return cell;                                              \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, _demux ? sig_a.size() << sig_s.size() : sig_a.size() >> sig_s.size()); \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, _demux ? sig_a.size() << sig_s.size() : sig_a.size() >> sig_s.size()); \
+		sig_y->attributes.set_src(src);                           \
 		add ## _func(name, sig_a, sig_s, sig_y, src);             \
 		return sig_y;                                             \
 	}
@@ -3409,17 +3308,18 @@ DEF_METHOD(Demux,    ID($demux),      1)
 #undef DEF_METHOD
 
 #define DEF_METHOD(_func, _type) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);                 \
 		cell->parameters[ID::WIDTH] = sig_a.size();               \
 		cell->setPort(ID::A, sig_a);                              \
 		cell->setPort(ID::B, sig_b);                              \
 		cell->setPort(ID::Y, sig_y);                              \
-		cell->set_src_attribute(src);                             \
+		cell->attributes.set_src(src);                            \
 		return cell;                                              \
 	} \
-	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const std::string &src) { \
-		RTLIL::SigSpec sig_y = addWire(NEW_ID, sig_a.size());     \
+	RTLIL::SigSpec RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, SrcRef src) { \
+		RTLIL::Wire *sig_y = addWire(NEW_ID, sig_a.size());       \
+		sig_y->attributes.set_src(src);                           \
 		add ## _func(name, sig_a, sig_s, sig_y, src);             \
 		return sig_y;                                             \
 	}
@@ -3427,60 +3327,60 @@ DEF_METHOD(Bweqx,    ID($bweqx))
 #undef DEF_METHOD
 
 #define DEF_METHOD_2(_func, _type, _P1, _P2) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);         \
 		cell->setPort("\\" #_P1, sig1);                   \
 		cell->setPort("\\" #_P2, sig2);                   \
-		cell->set_src_attribute(src);                     \
+		cell->attributes.set_src(src);                    \
 		return cell;                                      \
 	} \
-	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const std::string &src) { \
-		RTLIL::SigBit sig2 = addWire(NEW_ID);             \
+	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, SrcRef src) { \
+		RTLIL::Wire *sig2 = addWire(NEW_ID); sig2->attributes.set_src(src);             \
 		add ## _func(name, sig1, sig2, src);              \
 		return sig2;                                      \
 	}
 #define DEF_METHOD_3(_func, _type, _P1, _P2, _P3) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);         \
 		cell->setPort("\\" #_P1, sig1);                   \
 		cell->setPort("\\" #_P2, sig2);                   \
 		cell->setPort("\\" #_P3, sig3);                   \
-		cell->set_src_attribute(src);                     \
+		cell->attributes.set_src(src);                    \
 		return cell;                                      \
 	} \
-	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const std::string &src) { \
-		RTLIL::SigBit sig3 = addWire(NEW_ID);             \
+	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, SrcRef src) { \
+		RTLIL::Wire *sig3 = addWire(NEW_ID); sig3->attributes.set_src(src);             \
 		add ## _func(name, sig1, sig2, sig3, src);        \
 		return sig3;                                      \
 	}
 #define DEF_METHOD_4(_func, _type, _P1, _P2, _P3, _P4) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);         \
 		cell->setPort("\\" #_P1, sig1);                   \
 		cell->setPort("\\" #_P2, sig2);                   \
 		cell->setPort("\\" #_P3, sig3);                   \
 		cell->setPort("\\" #_P4, sig4);                   \
-		cell->set_src_attribute(src);                     \
+		cell->attributes.set_src(src);                    \
 		return cell;                                      \
 	} \
-	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const std::string &src) { \
-		RTLIL::SigBit sig4 = addWire(NEW_ID);             \
+	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, SrcRef src) { \
+		RTLIL::Wire *sig4 = addWire(NEW_ID); sig4->attributes.set_src(src);             \
 		add ## _func(name, sig1, sig2, sig3, sig4, src);  \
 		return sig4;                                      \
 	}
 #define DEF_METHOD_5(_func, _type, _P1, _P2, _P3, _P4, _P5) \
-	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, const RTLIL::SigBit &sig5, const std::string &src) { \
+	RTLIL::Cell* RTLIL::Module::add ## _func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, const RTLIL::SigBit &sig5, SrcRef src) { \
 		RTLIL::Cell *cell = addCell(name, _type);         \
 		cell->setPort("\\" #_P1, sig1);                   \
 		cell->setPort("\\" #_P2, sig2);                   \
 		cell->setPort("\\" #_P3, sig3);                   \
 		cell->setPort("\\" #_P4, sig4);                   \
 		cell->setPort("\\" #_P5, sig5);                   \
-		cell->set_src_attribute(src);                     \
+		cell->attributes.set_src(src);                    \
 		return cell;                                      \
 	} \
-	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, const std::string &src) { \
-		RTLIL::SigBit sig5 = addWire(NEW_ID);                  \
+	RTLIL::SigBit RTLIL::Module::_func(RTLIL::IdString name, const RTLIL::SigBit &sig1, const RTLIL::SigBit &sig2, const RTLIL::SigBit &sig3, const RTLIL::SigBit &sig4, SrcRef src) { \
+		RTLIL::Wire *sig5 = addWire(NEW_ID); sig5->attributes.set_src(src);                  \
 		add ## _func(name, sig1, sig2, sig3, sig4, sig5, src); \
 		return sig5;                                           \
 	}
@@ -3505,7 +3405,7 @@ DEF_METHOD_5(Oai4Gate,   ID($_OAI4_),   A, B, C, D, Y)
 #undef DEF_METHOD_4
 #undef DEF_METHOD_5
 
-RTLIL::Cell* RTLIL::Module::addPow(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool a_signed, bool b_signed, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addPow(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, bool a_signed, bool b_signed, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($pow));
 	cell->parameters[ID::A_SIGNED] = a_signed;
@@ -3516,11 +3416,11 @@ RTLIL::Cell* RTLIL::Module::addPow(RTLIL::IdString name, const RTLIL::SigSpec &s
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::B, sig_b);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addFa(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_c, const RTLIL::SigSpec &sig_x, const RTLIL::SigSpec &sig_y, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addFa(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_c, const RTLIL::SigSpec &sig_x, const RTLIL::SigSpec &sig_y, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($fa));
 	cell->parameters[ID::WIDTH] = sig_a.size();
@@ -3529,11 +3429,11 @@ RTLIL::Cell* RTLIL::Module::addFa(RTLIL::IdString name, const RTLIL::SigSpec &si
 	cell->setPort(ID::C, sig_c);
 	cell->setPort(ID::X, sig_x);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addSlice(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, RTLIL::Const offset, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addSlice(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, RTLIL::Const offset, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($slice));
 	cell->parameters[ID::A_WIDTH] = sig_a.size();
@@ -3541,11 +3441,11 @@ RTLIL::Cell* RTLIL::Module::addSlice(RTLIL::IdString name, const RTLIL::SigSpec 
 	cell->parameters[ID::OFFSET] = offset;
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addConcat(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addConcat(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($concat));
 	cell->parameters[ID::A_WIDTH] = sig_a.size();
@@ -3553,88 +3453,88 @@ RTLIL::Cell* RTLIL::Module::addConcat(RTLIL::IdString name, const RTLIL::SigSpec
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::B, sig_b);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addLut(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, RTLIL::Const lut, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addLut(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_y, RTLIL::Const lut, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($lut));
 	cell->parameters[ID::LUT] = lut;
 	cell->parameters[ID::WIDTH] = sig_a.size();
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addTribuf(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_y, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addTribuf(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_y, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($tribuf));
 	cell->parameters[ID::WIDTH] = sig_a.size();
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addAssert(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addAssert(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($assert));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addAssume(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addAssume(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($assume));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addLive(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addLive(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($live));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addFair(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addFair(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($fair));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addCover(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addCover(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_en, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($cover));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::EN, sig_en);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addEquiv(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addEquiv(RTLIL::IdString name, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_b, const RTLIL::SigSpec &sig_y, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($equiv));
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::B, sig_b);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addSr(RTLIL::IdString name, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr, const RTLIL::SigSpec &sig_q, bool set_polarity, bool clr_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addSr(RTLIL::IdString name, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr, const RTLIL::SigSpec &sig_q, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($sr));
 	cell->parameters[ID::SET_POLARITY] = set_polarity;
@@ -3643,21 +3543,21 @@ RTLIL::Cell* RTLIL::Module::addSr(RTLIL::IdString name, const RTLIL::SigSpec &si
 	cell->setPort(ID::SET, sig_set);
 	cell->setPort(ID::CLR, sig_clr);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addFf(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addFf(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($ff));
 	cell->parameters[ID::WIDTH] = sig_q.size();
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDff(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDff(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dff));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3665,11 +3565,11 @@ RTLIL::Cell* RTLIL::Module::addDff(RTLIL::IdString name, const RTLIL::SigSpec &s
 	cell->setPort(ID::CLK, sig_clk);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDffe(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDffe(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dffe));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3679,12 +3579,12 @@ RTLIL::Cell* RTLIL::Module::addDffe(RTLIL::IdString name, const RTLIL::SigSpec &
 	cell->setPort(ID::EN, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDffsr(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dffsr));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3696,12 +3596,12 @@ RTLIL::Cell* RTLIL::Module::addDffsr(RTLIL::IdString name, const RTLIL::SigSpec 
 	cell->setPort(ID::CLR, sig_clr);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDffsre(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dffsre));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3715,12 +3615,12 @@ RTLIL::Cell* RTLIL::Module::addDffsre(RTLIL::IdString name, const RTLIL::SigSpec
 	cell->setPort(ID::CLR, sig_clr);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdff(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const arst_value, bool clk_polarity, bool arst_polarity, const std::string &src)
+		RTLIL::Const arst_value, bool clk_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($adff));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3731,12 +3631,12 @@ RTLIL::Cell* RTLIL::Module::addAdff(RTLIL::IdString name, const RTLIL::SigSpec &
 	cell->setPort(ID::ARST, sig_arst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdffe(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const arst_value, bool clk_polarity, bool en_polarity, bool arst_polarity, const std::string &src)
+		RTLIL::Const arst_value, bool clk_polarity, bool en_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($adffe));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3749,12 +3649,12 @@ RTLIL::Cell* RTLIL::Module::addAdffe(RTLIL::IdString name, const RTLIL::SigSpec 
 	cell->setPort(ID::ARST, sig_arst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAldff(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_aload, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool aload_polarity, const std::string &src)
+		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool aload_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($aldff));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3765,12 +3665,12 @@ RTLIL::Cell* RTLIL::Module::addAldff(RTLIL::IdString name, const RTLIL::SigSpec 
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::AD, sig_ad);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAldffe(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_aload, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool en_polarity, bool aload_polarity, const std::string &src)
+		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool en_polarity, bool aload_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($aldffe));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3783,12 +3683,12 @@ RTLIL::Cell* RTLIL::Module::addAldffe(RTLIL::IdString name, const RTLIL::SigSpec
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::AD, sig_ad);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdff(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const srst_value, bool clk_polarity, bool srst_polarity, const std::string &src)
+		RTLIL::Const srst_value, bool clk_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($sdff));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3799,12 +3699,12 @@ RTLIL::Cell* RTLIL::Module::addSdff(RTLIL::IdString name, const RTLIL::SigSpec &
 	cell->setPort(ID::SRST, sig_srst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdffe(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, const std::string &src)
+		RTLIL::Const srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($sdffe));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3817,12 +3717,12 @@ RTLIL::Cell* RTLIL::Module::addSdffe(RTLIL::IdString name, const RTLIL::SigSpec 
 	cell->setPort(ID::SRST, sig_srst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdffce(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, const std::string &src)
+		RTLIL::Const srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($sdffce));
 	cell->parameters[ID::CLK_POLARITY] = clk_polarity;
@@ -3835,11 +3735,11 @@ RTLIL::Cell* RTLIL::Module::addSdffce(RTLIL::IdString name, const RTLIL::SigSpec
 	cell->setPort(ID::SRST, sig_srst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDlatch(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDlatch(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dlatch));
 	cell->parameters[ID::EN_POLARITY] = en_polarity;
@@ -3847,12 +3747,12 @@ RTLIL::Cell* RTLIL::Module::addDlatch(RTLIL::IdString name, const RTLIL::SigSpec
 	cell->setPort(ID::EN, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdlatch(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		RTLIL::Const arst_value, bool en_polarity, bool arst_polarity, const std::string &src)
+		RTLIL::Const arst_value, bool en_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($adlatch));
 	cell->parameters[ID::EN_POLARITY] = en_polarity;
@@ -3863,12 +3763,12 @@ RTLIL::Cell* RTLIL::Module::addAdlatch(RTLIL::IdString name, const RTLIL::SigSpe
 	cell->setPort(ID::ARST, sig_arst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDlatchsr(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($dlatchsr));
 	cell->parameters[ID::EN_POLARITY] = en_polarity;
@@ -3880,53 +3780,53 @@ RTLIL::Cell* RTLIL::Module::addDlatchsr(RTLIL::IdString name, const RTLIL::SigSp
 	cell->setPort(ID::CLR, sig_clr);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSrGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		const RTLIL::SigSpec &sig_q, bool set_polarity, bool clr_polarity, const std::string &src)
+		const RTLIL::SigSpec &sig_q, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_SR_%c%c_", set_polarity ? 'P' : 'N', clr_polarity ? 'P' : 'N'));
 	cell->setPort(ID::S, sig_set);
 	cell->setPort(ID::R, sig_clr);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addFfGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addFfGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($_FF_));
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDffGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDffGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFF_%c_", clk_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDffeGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDffeGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFFE_%c%c_", clk_polarity ? 'P' : 'N', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDffsrGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFFSR_%c%c%c_", clk_polarity ? 'P' : 'N', set_polarity ? 'P' : 'N', clr_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -3934,12 +3834,12 @@ RTLIL::Cell* RTLIL::Module::addDffsrGate(RTLIL::IdString name, const RTLIL::SigS
 	cell->setPort(ID::R, sig_clr);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDffsreGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool clk_polarity, bool en_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFFSRE_%c%c%c%c_", clk_polarity ? 'P' : 'N', set_polarity ? 'P' : 'N', clr_polarity ? 'P' : 'N', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -3948,24 +3848,24 @@ RTLIL::Cell* RTLIL::Module::addDffsreGate(RTLIL::IdString name, const RTLIL::Sig
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdffGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool arst_value, bool clk_polarity, bool arst_polarity, const std::string &src)
+		bool arst_value, bool clk_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFF_%c%c%c_", clk_polarity ? 'P' : 'N', arst_polarity ? 'P' : 'N', arst_value ? '1' : '0'));
 	cell->setPort(ID::C, sig_clk);
 	cell->setPort(ID::R, sig_arst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdffeGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool arst_value, bool clk_polarity, bool en_polarity, bool arst_polarity, const std::string &src)
+		bool arst_value, bool clk_polarity, bool en_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DFFE_%c%c%c%c_", clk_polarity ? 'P' : 'N', arst_polarity ? 'P' : 'N', arst_value ? '1' : '0', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -3973,12 +3873,12 @@ RTLIL::Cell* RTLIL::Module::addAdffeGate(RTLIL::IdString name, const RTLIL::SigS
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAldffGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_aload, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool aload_polarity, const std::string &src)
+		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool aload_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_ALDFF_%c%c_", clk_polarity ? 'P' : 'N', aload_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -3986,12 +3886,12 @@ RTLIL::Cell* RTLIL::Module::addAldffGate(RTLIL::IdString name, const RTLIL::SigS
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::AD, sig_ad);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAldffeGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_aload, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool en_polarity, bool aload_polarity, const std::string &src)
+		const RTLIL::SigSpec &sig_ad, bool clk_polarity, bool en_polarity, bool aload_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_ALDFFE_%c%c%c_", clk_polarity ? 'P' : 'N', aload_polarity ? 'P' : 'N', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -4000,24 +3900,24 @@ RTLIL::Cell* RTLIL::Module::addAldffeGate(RTLIL::IdString name, const RTLIL::Sig
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::AD, sig_ad);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdffGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool srst_value, bool clk_polarity, bool srst_polarity, const std::string &src)
+		bool srst_value, bool clk_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_SDFF_%c%c%c_", clk_polarity ? 'P' : 'N', srst_polarity ? 'P' : 'N', srst_value ? '1' : '0'));
 	cell->setPort(ID::C, sig_clk);
 	cell->setPort(ID::R, sig_srst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdffeGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, const std::string &src)
+		bool srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_SDFFE_%c%c%c%c_", clk_polarity ? 'P' : 'N', srst_polarity ? 'P' : 'N', srst_value ? '1' : '0', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -4025,12 +3925,12 @@ RTLIL::Cell* RTLIL::Module::addSdffeGate(RTLIL::IdString name, const RTLIL::SigS
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addSdffceGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_clk, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_srst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, const std::string &src)
+		bool srst_value, bool clk_polarity, bool en_polarity, bool srst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_SDFFCE_%c%c%c%c_", clk_polarity ? 'P' : 'N', srst_polarity ? 'P' : 'N', srst_value ? '1' : '0', en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::C, sig_clk);
@@ -4038,34 +3938,34 @@ RTLIL::Cell* RTLIL::Module::addSdffceGate(RTLIL::IdString name, const RTLIL::Sig
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addDlatchGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addDlatchGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DLATCH_%c_", en_polarity ? 'P' : 'N'));
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addAdlatchGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_arst, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q,
-		bool arst_value, bool en_polarity, bool arst_polarity, const std::string &src)
+		bool arst_value, bool en_polarity, bool arst_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DLATCH_%c%c%c_", en_polarity ? 'P' : 'N', arst_polarity ? 'P' : 'N', arst_value ? '1' : '0'));
 	cell->setPort(ID::E, sig_en);
 	cell->setPort(ID::R, sig_arst);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
 RTLIL::Cell* RTLIL::Module::addDlatchsrGate(RTLIL::IdString name, const RTLIL::SigSpec &sig_en, const RTLIL::SigSpec &sig_set, const RTLIL::SigSpec &sig_clr,
-		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, bool set_polarity, bool clr_polarity, const std::string &src)
+		RTLIL::SigSpec sig_d, const RTLIL::SigSpec &sig_q, bool en_polarity, bool set_polarity, bool clr_polarity, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, stringf("$_DLATCHSR_%c%c%c_", en_polarity ? 'P' : 'N', set_polarity ? 'P' : 'N', clr_polarity ? 'P' : 'N'));
 	cell->setPort(ID::E, sig_en);
@@ -4073,72 +3973,78 @@ RTLIL::Cell* RTLIL::Module::addDlatchsrGate(RTLIL::IdString name, const RTLIL::S
 	cell->setPort(ID::R, sig_clr);
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::Cell* RTLIL::Module::addAnyinit(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addAnyinit(RTLIL::IdString name, const RTLIL::SigSpec &sig_d, const RTLIL::SigSpec &sig_q, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($anyinit));
 	cell->parameters[ID::WIDTH] = sig_q.size();
 	cell->setPort(ID::D, sig_d);
 	cell->setPort(ID::Q, sig_q);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::SigSpec RTLIL::Module::Anyconst(RTLIL::IdString name, int width, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::Anyconst(RTLIL::IdString name, int width, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, width);
+	RTLIL::Wire *sig = addWire(NEW_ID, width);
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($anyconst));
 	cell->setParam(ID::WIDTH, width);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::Anyseq(RTLIL::IdString name, int width, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::Anyseq(RTLIL::IdString name, int width, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, width);
+	RTLIL::Wire *sig = addWire(NEW_ID, width);
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($anyseq));
 	cell->setParam(ID::WIDTH, width);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::Allconst(RTLIL::IdString name, int width, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::Allconst(RTLIL::IdString name, int width, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, width);
+	RTLIL::Wire *sig = addWire(NEW_ID, width);
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($allconst));
 	cell->setParam(ID::WIDTH, width);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::Allseq(RTLIL::IdString name, int width, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::Allseq(RTLIL::IdString name, int width, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, width);
+	RTLIL::Wire *sig = addWire(NEW_ID, width);
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($allseq));
 	cell->setParam(ID::WIDTH, width);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::Initstate(RTLIL::IdString name, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::Initstate(RTLIL::IdString name, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID);
+	RTLIL::Wire *sig = addWire(NEW_ID);
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($initstate));
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::SetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::SetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, sig_a.size());
+	RTLIL::Wire *sig = addWire(NEW_ID, sig_a.size());
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($set_tag));
 	cell->parameters[ID::WIDTH] = sig_a.size();
 	cell->parameters[ID::TAG] = tag;
@@ -4146,11 +4052,11 @@ RTLIL::SigSpec RTLIL::Module::SetTag(RTLIL::IdString name, const std::string &ta
 	cell->setPort(ID::SET, sig_s);
 	cell->setPort(ID::CLR, sig_c);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::Cell* RTLIL::Module::addSetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, const RTLIL::SigSpec &sig_y, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addSetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, const RTLIL::SigSpec &sig_y, SrcRef src)
 {
 	Cell *cell = addCell(name, ID($set_tag));
 	cell->parameters[ID::WIDTH] = sig_a.size();
@@ -4159,23 +4065,24 @@ RTLIL::Cell* RTLIL::Module::addSetTag(RTLIL::IdString name, const std::string &t
 	cell->setPort(ID::SET, sig_s);
 	cell->setPort(ID::CLR, sig_c);
 	cell->setPort(ID::Y, sig_y);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::SigSpec RTLIL::Module::GetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::GetTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, sig_a.size());
+	RTLIL::Wire *sig = addWire(NEW_ID, sig_a.size());
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($get_tag));
 	cell->parameters[ID::WIDTH] = sig_a.size();
 	cell->parameters[ID::TAG] = tag;
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::Cell* RTLIL::Module::addOverwriteTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, const std::string &src)
+RTLIL::Cell* RTLIL::Module::addOverwriteTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const RTLIL::SigSpec &sig_s, const RTLIL::SigSpec &sig_c, SrcRef src)
 {
 	RTLIL::Cell *cell = addCell(name, ID($overwrite_tag));
 	cell->parameters[ID::WIDTH] = sig_a.size();
@@ -4183,152 +4090,111 @@ RTLIL::Cell* RTLIL::Module::addOverwriteTag(RTLIL::IdString name, const std::str
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::SET, sig_s);
 	cell->setPort(ID::CLR, sig_c);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return cell;
 }
 
-RTLIL::SigSpec RTLIL::Module::OriginalTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::OriginalTag(RTLIL::IdString name, const std::string &tag, const RTLIL::SigSpec &sig_a, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, sig_a.size());
+	RTLIL::Wire *sig = addWire(NEW_ID, sig_a.size());
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($original_tag));
 	cell->parameters[ID::WIDTH] = sig_a.size();
 	cell->parameters[ID::TAG] = tag;
 	cell->setPort(ID::A, sig_a);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
-RTLIL::SigSpec RTLIL::Module::FutureFF(RTLIL::IdString name, const RTLIL::SigSpec &sig_e, const std::string &src)
+RTLIL::SigSpec RTLIL::Module::FutureFF(RTLIL::IdString name, const RTLIL::SigSpec &sig_e, SrcRef src)
 {
-	RTLIL::SigSpec sig = addWire(NEW_ID, sig_e.size());
+	RTLIL::Wire *sig = addWire(NEW_ID, sig_e.size());
+	sig->attributes.set_src(src);
 	Cell *cell = addCell(name, ID($future_ff));
 	cell->parameters[ID::WIDTH] = sig_e.size();
 	cell->setPort(ID::A, sig_e);
 	cell->setPort(ID::Y, sig);
-	cell->set_src_attribute(src);
+	cell->attributes.set_src(src);
 	return sig;
 }
 
 std::string RTLIL::Module::to_rtlil_str() const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_module(f, "", const_cast<RTLIL::Module*>(this), design, false);
+	RTLIL_BACKEND::dump_module(f, "", const_cast<RTLIL::Module*>(this), design, false, true, false, RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
 
-RTLIL::Wire::Wire()
+RTLIL::Wire::Wire(RTLIL::Module *module, int width) : detail::ModuleChild(module), width(width)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
+	hashidx_ = module->design->next_wire_hashidx(width);
 
-	module = nullptr;
-	width = 1;
 	start_offset = 0;
 	port_id = 0;
 	port_input = false;
 	port_output = false;
 	upto = false;
 	is_signed = false;
-
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Wire::get_all_wires()->insert(std::pair<unsigned int, RTLIL::Wire*>(hashidx_, this));
-#endif
 }
 
 RTLIL::Wire::~Wire()
 {
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Wire::get_all_wires()->erase(hashidx_);
-#endif
 }
 
 std::string RTLIL::Wire::to_rtlil_str() const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_wire(f, "", this);
+	RTLIL_BACKEND::dump_wire(f, "", this, design(), RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
 
-#ifdef YOSYS_ENABLE_PYTHON
-static std::map<unsigned int, RTLIL::Wire*> all_wires;
-std::map<unsigned int, RTLIL::Wire*> *RTLIL::Wire::get_all_wires(void)
+RTLIL::Memory::Memory(RTLIL::Module *module) : detail::ModuleChild(module)
 {
-	return &all_wires;
-}
-#endif
-
-RTLIL::Memory::Memory()
-{
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
+	hashidx_ = module->design->next_hashidx();
 
 	width = 1;
 	start_offset = 0;
 	size = 0;
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Memory::get_all_memorys()->insert(std::pair<unsigned int, RTLIL::Memory*>(hashidx_, this));
-#endif
 }
 
 std::string RTLIL::Memory::to_rtlil_str() const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_memory(f, "", this);
+	RTLIL_BACKEND::dump_memory(f, "", this, design(), RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
 
-RTLIL::Process::Process() : module(nullptr)
+RTLIL::Process::Process(RTLIL::Module *module) : detail::ModuleChild(module), root_case(module)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
+	hashidx_ = module->design->next_hashidx();
 }
 
 std::string RTLIL::Process::to_rtlil_str() const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_proc(f, "", this);
+	RTLIL_BACKEND::dump_proc(f, "", this, design(), RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
 
-RTLIL::Cell::Cell() : module(nullptr)
+RTLIL::Cell::Cell(RTLIL::Module *module) : detail::ModuleChild(module)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
+	hashidx_ = module->design->next_hashidx();
 
 	// log("#memtrace# %p\n", this);
 	memhasher();
-
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Cell::get_all_cells()->insert(std::pair<unsigned int, RTLIL::Cell*>(hashidx_, this));
-#endif
 }
 
 RTLIL::Cell::~Cell()
 {
-#ifdef YOSYS_ENABLE_PYTHON
-	RTLIL::Cell::get_all_cells()->erase(hashidx_);
-#endif
 }
 
 std::string RTLIL::Cell::to_rtlil_str() const
 {
 	std::ostringstream f;
-	RTLIL_BACKEND::dump_cell(f, "", this);
+	RTLIL_BACKEND::dump_cell(f, "", this, design(), RTLIL_BACKEND::DumpMode::Readable);
 	return f.str();
 }
-
-#ifdef YOSYS_ENABLE_PYTHON
-static std::map<unsigned int, RTLIL::Cell*> all_cells;
-std::map<unsigned int, RTLIL::Cell*> *RTLIL::Cell::get_all_cells(void)
-{
-	return &all_cells;
-}
-#endif
 
 bool RTLIL::Cell::hasPort(RTLIL::IdString portname) const
 {
@@ -4356,12 +4222,12 @@ bool RTLIL::Cell::known() const
 	return false;
 }
 
-bool RTLIL::Cell::input(RTLIL::IdString portname) const
+bool RTLIL::Cell::input(IdString portname) const
 {
 	if (yosys_celltypes.cell_known(type))
-		return yosys_celltypes.cell_input(type, portname);
+		return yosys_celltypes.cell_input(type.ref(), portname);
 	if (module && module->design) {
-		RTLIL::Module *m = module->design->module(type);
+		RTLIL::Module *m = module->design->module(type.ref());
 		RTLIL::Wire *w = m ? m->wire(portname) : nullptr;
 		return w && w->port_input;
 	}
@@ -4373,7 +4239,7 @@ bool RTLIL::Cell::output(RTLIL::IdString portname) const
 	if (yosys_celltypes.cell_known(type))
 		return yosys_celltypes.cell_output(type, portname);
 	if (module && module->design) {
-		RTLIL::Module *m = module->design->module(type);
+		RTLIL::Module *m = module->design->module(type.ref());
 		RTLIL::Wire *w = m ? m->wire(portname) : nullptr;
 		return w && w->port_output;
 	}
@@ -4382,10 +4248,10 @@ bool RTLIL::Cell::output(RTLIL::IdString portname) const
 
 RTLIL::PortDir RTLIL::Cell::port_dir(RTLIL::IdString portname) const
 {
-	if (yosys_celltypes.cell_known(type))
+	if (yosys_celltypes.cell_known(type.ref()))
 		return yosys_celltypes.cell_port_dir(type, portname);
 	if (module && module->design) {
-		RTLIL::Module *m = module->design->module(type);
+		RTLIL::Module *m = module->design->module(type.ref());
 		if (m == nullptr)
 			return PortDir::PD_UNKNOWN;
 		RTLIL::Wire *w = m->wire(portname);
@@ -4426,9 +4292,9 @@ const RTLIL::Const &RTLIL::Cell::getParam(RTLIL::IdString paramname) const
 
 void RTLIL::Cell::sort()
 {
-	connections_.sort(sort_by_id_str());
-	parameters.sort(sort_by_id_str());
-	attributes.sort(sort_by_id_str());
+	connections_.sort(sort_by_id_str(module->twines()));
+	parameters.sort(sort_by_id_str(module->twines()));
+	plain_attribute_dict(attributes).sort(sort_by_id_str(module->twines()));
 }
 
 void RTLIL::Cell::check()
@@ -4441,11 +4307,11 @@ void RTLIL::Cell::check()
 
 void RTLIL::Cell::fixup_parameters(bool set_a_signed, bool set_b_signed)
 {
-	if (!type.begins_with("$") || type.begins_with("$_") || type.begins_with("$paramod") || type.begins_with("$fmcombine") ||
+	if (type.isPublic() || type.begins_with("$_") || type.begins_with("$paramod") || type.begins_with("$fmcombine") ||
 			type.begins_with("$verific$") || type.begins_with("$array:") || type.begins_with("$extern:"))
 		return;
 
-	if (type == ID($buf) || type == ID($mux) || type == ID($pmux) || type == ID($bmux) || type == ID($bwmux) || type == ID($bweqx)) {
+	if (type == ID($buf) || type == ID($barrier) || type == ID($mux) || type == ID($pmux) || type == ID($bmux) || type == ID($bwmux) || type == ID($bweqx)) {
 		parameters[ID::WIDTH] = GetSize(connections_[ID::Y]);
 		if (type.in(ID($pmux), ID($bmux)))
 			parameters[ID::S_WIDTH] = GetSize(connections_[ID::S]);
@@ -4509,6 +4375,11 @@ void RTLIL::Cell::fixup_parameters(bool set_a_signed, bool set_b_signed)
 		parameters[ID::WIDTH] = GetSize(connections_[ID::Q]);
 
 	check();
+}
+
+bool RTLIL::Cell::has_keep_attr() const {
+	return attributes.get_bool(ID::keep) || (module && module->design && module->design->module(type.ref()) &&
+			module->design->module(type.ref())->attributes.get_bool(ID::keep));
 }
 
 bool RTLIL::Cell::has_memid() const
@@ -4843,8 +4714,7 @@ Hasher::hash_t RTLIL::SigSpec::updhash() const
 			for (auto &v : c.data)
 				h.eat(v);
 		} else {
-			h.eat(c.wire->name.index_);
-			h.eat(c.offset);
+			h = RTLIL::SigBit(c.wire, c.offset).hash_into(h);
 			h.eat(c.width);
 		}
 	Hasher::hash_t result = h.yield();
@@ -5768,6 +5638,11 @@ static void sigspec_parse_split(std::vector<std::string> &tokens, const std::str
 	tokens.push_back(text.substr(start));
 }
 
+static RTLIL::Wire *sigspec_parse_wire(RTLIL::Module *module, const std::string &netname)
+{
+	return module->wire(netname);
+}
+
 bool RTLIL::SigSpec::parse(RTLIL::SigSpec &sig, RTLIL::Module *module, std::string str)
 {
 	std::vector<std::string> tokens;
@@ -5784,10 +5659,10 @@ bool RTLIL::SigSpec::parse(RTLIL::SigSpec &sig, RTLIL::Module *module, std::stri
 
 		if (('0' <= netname[0] && netname[0] <= '9') || netname[0] == '\'') {
 			VERILOG_FRONTEND::ConstParser p{Location()};
-			auto ast = p.const2ast(netname);
-			if (ast == nullptr)
+			auto parsed = p.parse(netname);
+			if (!parsed)
 				return false;
-			sig.append(RTLIL::Const(ast->bits));
+			sig.append(RTLIL::Const(parsed->bits));
 			continue;
 		}
 
@@ -5797,7 +5672,7 @@ bool RTLIL::SigSpec::parse(RTLIL::SigSpec &sig, RTLIL::Module *module, std::stri
 		if (netname[0] != '$' && netname[0] != '\\')
 			netname = "\\" + netname;
 
-		if (module->wires_.count(netname) == 0) {
+		if (sigspec_parse_wire(module, netname) == nullptr) {
 			size_t indices_pos = netname.size()-1;
 			if (indices_pos > 2 && netname[indices_pos] == ']')
 			{
@@ -5814,10 +5689,10 @@ bool RTLIL::SigSpec::parse(RTLIL::SigSpec &sig, RTLIL::Module *module, std::stri
 			}
 		}
 
-		if (module->wires_.count(netname) == 0)
+		RTLIL::Wire *wire = sigspec_parse_wire(module, netname);
+		if (wire == nullptr)
 			return false;
 
-		RTLIL::Wire *wire = module->wires_.at(netname);
 		if (!indices.empty()) {
 			std::vector<std::string> index_tokens;
 			sigspec_parse_split(index_tokens, indices.substr(1, indices.size()-2), ':');
@@ -5851,14 +5726,14 @@ bool RTLIL::SigSpec::parse_sel(RTLIL::SigSpec &sig, RTLIL::Design *design, RTLIL
 	if (str.empty() || str[0] != '@')
 		return parse(sig, module, str);
 
-	str = RTLIL::escape_id(str.substr(1));
-	if (design->selection_vars.count(str) == 0)
+	IdString sel_name = design->twines().find(RTLIL::escape_id(str.substr(1)));
+	if (sel_name == IdString::Null || design->selection_vars.count(sel_name) == 0)
 		return false;
 
 	sig = RTLIL::SigSpec();
-	RTLIL::Selection &sel = design->selection_vars.at(str);
+	RTLIL::Selection &sel = design->selection_vars.at(sel_name);
 	for (auto &it : module->wires_)
-		if (sel.selected_member(module->name, it.first))
+		if (sel.selected_member(module->name, it.second->name))
 			sig.append(it.second);
 
 	return true;
@@ -5911,14 +5786,15 @@ bool RTLIL::CaseRule::empty() const
 	return actions.empty() && switches.empty();
 }
 
-RTLIL::CaseRule *RTLIL::CaseRule::clone() const
+RTLIL::CaseRule *RTLIL::CaseRule::clone(RTLIL::Module *module) const
 {
-	RTLIL::CaseRule *new_caserule = new RTLIL::CaseRule;
+	RTLIL::CaseRule *new_caserule = new RTLIL::CaseRule(module);
 	new_caserule->compare = compare;
 	new_caserule->actions = actions;
-	new_caserule->attributes = attributes;
+	static_cast<RTLIL::AttrObject &>(*new_caserule) = *this;
+	new_caserule->compare_attributes = compare_attributes;
 	for (auto &it : switches)
-		new_caserule->switches.push_back(it->clone());
+		new_caserule->switches.push_back(it->clone(module));
 	return new_caserule;
 }
 
@@ -5933,13 +5809,14 @@ bool RTLIL::SwitchRule::empty() const
 	return cases.empty();
 }
 
-RTLIL::SwitchRule *RTLIL::SwitchRule::clone() const
+RTLIL::SwitchRule *RTLIL::SwitchRule::clone(RTLIL::Module *module) const
 {
-	RTLIL::SwitchRule *new_switchrule = new RTLIL::SwitchRule;
+	RTLIL::SwitchRule *new_switchrule = new RTLIL::SwitchRule(module);
 	new_switchrule->signal = signal;
-	new_switchrule->attributes = attributes;
+	static_cast<RTLIL::AttrObject &>(*new_switchrule) = *this;
+	new_switchrule->signal_attributes = signal_attributes;
 	for (auto &it : cases)
-		new_switchrule->cases.push_back(it->clone());
+		new_switchrule->cases.push_back(it->clone(module));
 	return new_switchrule;
 
 }
@@ -5960,14 +5837,22 @@ RTLIL::Process::~Process()
 		delete *it;
 }
 
-RTLIL::Process *RTLIL::Process::clone() const
+std::vector<RTLIL::CaseRule*> RTLIL::Process::case_rules()
 {
-	RTLIL::Process *new_proc = new RTLIL::Process;
+	std::vector<RTLIL::CaseRule*> rules{&root_case};
+	for (size_t i = 0; i < rules.size(); i++)
+		for (auto *sw : rules[i]->switches)
+			rules.insert(rules.end(), sw->cases.begin(), sw->cases.end());
+	return rules;
+}
 
-	new_proc->name = name;
-	new_proc->attributes = attributes;
+RTLIL::Process *RTLIL::Process::clone(RTLIL::Module *module) const
+{
+	RTLIL::Process *new_proc = new RTLIL::Process(module);
 
-	RTLIL::CaseRule *rc_ptr = root_case.clone();
+	static_cast<RTLIL::AttrObject &>(*new_proc) = *this;
+
+	RTLIL::CaseRule *rc_ptr = root_case.clone(module);
 	new_proc->root_case = *rc_ptr;
 	rc_ptr->switches.clear();
 	delete rc_ptr;
@@ -5978,15 +5863,7 @@ RTLIL::Process *RTLIL::Process::clone() const
 	return new_proc;
 }
 
-#ifdef YOSYS_ENABLE_PYTHON
 RTLIL::Memory::~Memory()
 {
-	RTLIL::Memory::get_all_memorys()->erase(hashidx_);
 }
-static std::map<unsigned int, RTLIL::Memory*> all_memorys;
-std::map<unsigned int, RTLIL::Memory*> *RTLIL::Memory::get_all_memorys(void)
-{
-	return &all_memorys;
-}
-#endif
 YOSYS_NAMESPACE_END

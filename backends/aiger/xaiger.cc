@@ -127,6 +127,9 @@ struct XAigerWriter
 
 	XAigerWriter(Module *module, bool dff_mode) : design(module->design), module(module), sigmap(module)
 	{
+#ifndef NDEBUG
+		pool<std::pair<IdString,TimingInfo::NameBit>> seen;
+#endif
 		pool<SigBit> undriven_bits;
 		pool<SigBit> unused_bits;
 
@@ -142,11 +145,11 @@ struct XAigerWriter
 
 		// promote keep wires
 		for (auto wire : module->wires())
-			if (wire->get_bool_attribute(ID::keep))
+			if (wire->attributes.get_bool(ID::keep))
 				sigmap.add(wire);
 
 		for (auto wire : module->wires()) {
-			auto it = wire->attributes.find(ID::init);
+			const Const *init = wire->attributes.has(ID::init) ? &wire->attributes.at(ID::init) : nullptr;
 			for (int i = 0; i < GetSize(wire); i++)
 			{
 				SigBit wirebit(wire, i);
@@ -166,18 +169,18 @@ struct XAigerWriter
 				if (wire->port_input)
 					input_bits.insert(bit);
 
-				bool keep = wire->get_bool_attribute(ID::keep);
+				bool keep = wire->attributes.get_bool(ID::keep);
 				if (wire->port_output || keep) {
 					if (bit != wirebit)
 						alias_map[wirebit] = bit;
 					output_bits.insert(wirebit);
 				}
 
-				if (it != wire->attributes.end()) {
-					auto s = it->second[i];
+				if (init != nullptr) {
+					auto s = (*init)[i];
 					if (s != State::Sx) {
-						auto r = init_map.insert(std::make_pair(bit, it->second[i]));
-						if (!r.second && r.first->second != it->second[i])
+						auto r = init_map.insert(std::make_pair(bit, s));
+						if (!r.second && r.first->second != s)
 							log_error("Bit '%s' has a conflicting (* init *) value.\n", log_signal(bit));
 					}
 				}
@@ -210,7 +213,7 @@ struct XAigerWriter
 					continue;
 				}
 
-				if (dff_mode && cell->type.in(ID($_DFF_N_), ID($_DFF_P_)) && !cell->get_bool_attribute(ID::abc9_keep))
+				if (dff_mode && cell->type.in(ID($_DFF_N_), ID($_DFF_P_)) && !cell->attributes.get_bool(ID::abc9_keep))
 				{
 					SigBit D = sigmap(cell->getPort(ID::D).as_bit());
 					SigBit Q = sigmap(cell->getPort(ID::Q).as_bit());
@@ -229,18 +232,17 @@ struct XAigerWriter
 			if (inst_module && inst_module->get_blackbox_attribute()) {
 				bool abc9_flop = false;
 
-				auto it = cell->attributes.find(ID::abc9_box_seq);
-				if (it != cell->attributes.end()) {
+				if (cell->attributes.has(ID::abc9_box_seq)) {
 					log_assert(!cell->has_keep_attr());
 					log_assert(cell->parameters.empty());
-					int abc9_box_seq = it->second.as_int();
+					int abc9_box_seq = cell->attributes.at(ID::abc9_box_seq).as_int();
 					if (GetSize(box_list) <= abc9_box_seq)
 						box_list.resize(abc9_box_seq+1);
 					box_list[abc9_box_seq] = cell;
 					// Only flop boxes may have arrival times
 					//   (all others are combinatorial)
 					log_assert(cell->parameters.empty());
-					abc9_flop = inst_module->get_bool_attribute(ID::abc9_flop);
+					abc9_flop = inst_module->attributes.get_bool(ID::abc9_flop);
 					if (!abc9_flop)
 						continue;
 				}
@@ -266,9 +268,8 @@ struct XAigerWriter
 
 #ifndef NDEBUG
 					if (ys_debug(1)) {
-						static pool<std::pair<IdString,TimingInfo::NameBit>> seen;
 						if (seen.emplace(inst_module->name, i.first).second) log("%s.%s[%d] abc9_arrival = %d\n",
-								cell->type.unescape(), i.first.name.unescape(), offset, d);
+								cell->type.unescape(), cell->twines().unescaped_str(i.first.name), offset, d);
 					}
 #endif
 					arrival_times[rhs[offset]] = d;
@@ -285,7 +286,7 @@ struct XAigerWriter
 				auto is_input = (port_wire && port_wire->port_input) || !cell_known || cell->input(c.first);
 				auto is_output = (port_wire && port_wire->port_output) || !cell_known || cell->output(c.first);
 				if (!is_input && !is_output)
-					log_error("Connection '%s' on cell '%s' (type '%s') not recognised!\n", c.first.unescape(), cell, cell->type.unescape());
+					log_error("Connection '%s' on cell '%s' (type '%s') not recognised!\n", cell->twines().unescaped_str(c.first), cell, cell->type.unescape());
 
 				if (is_input)
 					for (auto b : c.second) {
@@ -312,7 +313,7 @@ struct XAigerWriter
 
 			RTLIL::Module* box_module = design->module(cell->type);
 			log_assert(box_module);
-			log_assert(box_module->has_attribute(ID::abc9_box_id));
+			log_assert(box_module->attributes.has(ID::abc9_box_id));
 
 			auto r = box_ports.insert(cell->type);
 			if (r.second) {
@@ -322,7 +323,7 @@ struct XAigerWriter
 				for (const auto &port_name : box_module->ports) {
 					auto w = box_module->wire(port_name);
 					log_assert(w);
-					if (w->get_bool_attribute(ID::abc9_carry)) {
+					if (w->attributes.get_bool(ID::abc9_carry)) {
 						if (w->port_input) {
 							if (carry_in != IdString())
 								log_error("Module '%s' contains more than one 'abc9_carry' input port.\n", box_module);
@@ -393,8 +394,8 @@ struct XAigerWriter
 
 		struct sort_by_port_id {
 			bool operator()(const RTLIL::SigBit& a, const RTLIL::SigBit& b) const {
-				return a.wire->port_id < b.wire->port_id ||
-				    (a.wire->port_id == b.wire->port_id && a.offset < b.offset);
+				return std::tie(a.wire->port_id, a.wire->name, a.offset) <
+				    std::tie(b.wire->port_id, b.wire->name, b.offset);
 			}
 		};
 		input_bits.sort(sort_by_port_id());
@@ -640,10 +641,11 @@ struct XAigerWriter
 			RTLIL::Design *holes_design;
 			auto it = saved_designs.find("$abc9_holes");
 			if (it != saved_designs.end())
-				holes_design = it->second;
+				holes_design = it->second.get();
 			else
 				holes_design = nullptr;
-			RTLIL::Module *holes_module = holes_design ? holes_design->module(module->name) : nullptr;
+			RTLIL::Module *holes_module = holes_design ?
+					holes_design->module(holes_design->twines().find_from(module->twines(), module->name)) : nullptr;
 			if (holes_module) {
 				std::stringstream a_buffer;
 				XAigerWriter writer(holes_module, false /* dff_mode */);
@@ -679,25 +681,26 @@ struct XAigerWriter
 		design->scratchpad_set_int("write_xaiger.num_outputs", output_bits.size());
 	}
 
-	void write_map(std::ostream &f)
+	void write_map(std::ostream &f, bool name_mode)
 	{
 		dict<int, string> input_lines;
 		dict<int, string> output_lines;
 
 		for (auto wire : module->wires())
 		{
+			std::string sym = name_mode ? wire->name.unescape() : design->twines().ref_token(wire->name);
 			for (int i = 0; i < GetSize(wire); i++)
 			{
 				RTLIL::SigBit b(wire, i);
 				if (input_bits.count(b)) {
 					int a = aig_map.at(b);
 					log_assert((a & 1) == 0);
-					input_lines[a] += stringf("input %d %d %s\n", (a >> 1)-1, wire->start_offset+i, wire);
+					input_lines[a] += stringf("input %d %d %s\n", (a >> 1)-1, wire->start_offset+i, sym);
 				}
 
 				if (output_bits.count(b)) {
 					int o = ordered_outputs.at(b);
-					output_lines[o] += stringf("output %d %d %s\n", o - GetSize(co_bits), wire->start_offset+i, wire);
+					output_lines[o] += stringf("output %d %d %s\n", o - GetSize(co_bits), wire->start_offset+i, sym);
 				}
 			}
 		}
@@ -709,7 +712,8 @@ struct XAigerWriter
 
 		int box_count = 0;
 		for (auto cell : box_list)
-			f << stringf("box %d %d %s\n", box_count++, 0, cell->name.unescape());
+			f << stringf("box %d %d %s\n", box_count++, 0,
+					name_mode ? cell->name.unescape() : design->twines().ref_token(cell->name));
 
 		output_lines.sort();
 		for (auto &it : output_lines)
@@ -736,7 +740,13 @@ struct XAigerBackend : public Backend {
 		log("        write ASCII version of AIGER format\n");
 		log("\n");
 		log("    -map <filename>\n");
-		log("        write an extra file with port and box symbols\n");
+		log("        write an extra file with port and box symbols, as opaque name\n");
+		log("        references that 'abc_ops_reintegrate' resolves. They are only\n");
+		log("        valid within the run of yosys that wrote them.\n");
+		log("\n");
+		log("    -map-strings\n");
+		log("        write strings into the -map file instead of internal ID integers.\n");
+		log("        Not readable with read_xaiger, for debugging only.\n");
 		log("\n");
 		log("    -dff\n");
 		log("        write $_DFF_[NP]_ cells\n");
@@ -744,7 +754,7 @@ struct XAigerBackend : public Backend {
 	}
 	void execute(std::ostream *&f, std::string filename, std::vector<std::string> args, RTLIL::Design *design) override
 	{
-		bool ascii_mode = false, dff_mode = false;
+		bool ascii_mode = false, dff_mode = false, map_names_mode = false;
 		std::string map_filename;
 
 		log_header(design, "Executing XAIGER backend.\n");
@@ -760,6 +770,10 @@ struct XAigerBackend : public Backend {
 				map_filename = args[++argidx];
 				continue;
 			}
+			if (args[argidx] == "-map-strings") {
+				map_names_mode = true;
+				continue;
+			}
 			if (args[argidx] == "-dff") {
 				dff_mode = true;
 				continue;
@@ -767,6 +781,9 @@ struct XAigerBackend : public Backend {
 			break;
 		}
 		extra_args(f, filename, args, argidx, !ascii_mode);
+
+		if (map_names_mode && map_filename.empty())
+			log_cmd_error("The -map-names option requires -map.\n");
 
 		Module *top_module = design->top_module();
 
@@ -789,7 +806,7 @@ struct XAigerBackend : public Backend {
 			mapf.open(map_filename.c_str(), std::ofstream::trunc);
 			if (mapf.fail())
 				log_error("Can't open file `%s' for writing: %s\n", map_filename, strerror(errno));
-			writer.write_map(mapf);
+			writer.write_map(mapf, map_names_mode);
 		}
 	}
 } XAigerBackend;

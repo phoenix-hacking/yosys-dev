@@ -17,6 +17,7 @@
  *
  */
 
+#include "kernel/attributes/import_export.h"
 #include "kernel/register.h"
 #include "kernel/rtlil.h"
 #include "kernel/log.h"
@@ -26,33 +27,34 @@ PRIVATE_NAMESPACE_BEGIN
 
 struct setunset_t
 {
-	RTLIL::IdString name;
+	std::string name;
 	RTLIL::Const value;
 	bool unset;
 
 	setunset_t(std::string unset_name) : name(RTLIL::escape_id(unset_name)), value(), unset(true) { }
 
-	setunset_t(std::string set_name, std::string set_value) : name(RTLIL::escape_id(set_name)), value(), unset(false)
-	{
-		if (set_value.compare(0, 1, "\"") == 0 && set_value.compare(GetSize(set_value)-1, std::string::npos, "\"") == 0) {
-			value = RTLIL::Const(set_value.substr(1, GetSize(set_value)-2));
-		} else {
-			RTLIL::SigSpec sig_value;
-			if (!RTLIL::SigSpec::parse(sig_value, nullptr, set_value))
-				log_cmd_error("Can't decode value '%s'!\n", set_value);
-			value = sig_value.as_const();
-			value.tag_bare_integer_const(set_value);
-		}
-	}
+	setunset_t(std::string set_name, std::string set_value) : name(RTLIL::escape_id(set_name)), value(parse_const_arg(set_value)), unset(false) { }
 };
 
-static void do_setunset(dict<RTLIL::IdString, RTLIL::Const> &attrs, const std::vector<setunset_t> &list)
+static void do_setunset(RTLIL::Design *design, dict<IdString, RTLIL::Const> &attrs, const std::vector<setunset_t> &list)
 {
 	for (auto &item : list)
-		if (item.unset)
-			attrs.erase(item.name);
-		else
-			attrs[item.name] = item.value;
+		if (item.unset) {
+			IdString name = design->twines().find(item.name);
+			if (name != IdString::Null)
+				attrs.erase(name);
+		} else
+			attrs[design->twines().add(item.name)] = item.value;
+}
+
+static void do_setunset(RTLIL::Design *design, AttrTarget target, const std::vector<setunset_t> &list)
+{
+	for (auto &item : list) {
+		if (!item.unset)
+			import_attribute(target, design->twines().add(item.name), item.value);
+		else if (IdString id = design->twines().find(item.name); id != IdString::Null)
+			remove_attribute(target, id);
+	}
 }
 
 struct SetattrPass : public Pass {
@@ -101,12 +103,12 @@ struct SetattrPass : public Pass {
 		{
 			if (flag_mod) {
 				if (module->is_selected_whole())
-					do_setunset(module->attributes, setunset_list);
+					do_setunset(design, module, setunset_list);
 				continue;
 			}
 
 			for (auto memb : module->selected_members())
-				do_setunset(memb->attributes, setunset_list);
+				do_setunset(design, {module, memb.obj}, setunset_list);
 		}
 	}
 } SetattrPass;
@@ -138,7 +140,7 @@ struct WbflipPass : public Pass {
 		extra_args(args, argidx, design);
 
 		for (auto *module : design->selected_modules(RTLIL::SELECT_ALL, RTLIL::SB_EXCL_BB_ONLY))
-			module->set_bool_attribute(ID::whitebox, !module->get_bool_attribute(ID::whitebox));
+			module->attributes.set_bool(ID::whitebox, !module->attributes.get_bool(ID::whitebox));
 	}
 } WbflipPass;
 
@@ -187,8 +189,8 @@ struct SetparamPass : public Pass {
 		{
 			for (auto cell : module->selected_cells()) {
 				if (!new_cell_type.empty())
-					cell->type = new_cell_type;
-				do_setunset(cell->parameters, setunset_list);
+					cell->type = cell->twines().add(new_cell_type);
+				do_setunset(design, cell->parameters, setunset_list);
 			}
 		}
 	}
@@ -241,7 +243,7 @@ struct ChparamPass : public Pass {
 
 		extra_args(args, argidx, design);
 
-		do_setunset(new_parameters, setunset_list);
+		do_setunset(design, new_parameters, setunset_list);
 
 		if (list_mode) {
 			if (!new_parameters.empty())
@@ -249,7 +251,7 @@ struct ChparamPass : public Pass {
 			for (auto module : design->selected_modules()) {
 				log("%s:\n", module);
 				for (auto param : module->avail_parameters)
-					log("  %s\n", param.unescape());
+					log("  %s\n", PooledName(design, param).unescape());
 			}
 			return;
 		}

@@ -15,8 +15,13 @@ foreach (library simlib simcells)
 endforeach()
 
 yosys_core(kernel
-	binding.cc
-	binding.h
+	attributes/import_export.cc
+	attributes/import_export.h
+	attributes/storage.h
+	attributes/target.h
+	attributes/transfer.cc
+	attributes/transfer.h
+	bitpattern.cc
 	bitpattern.h
 	calc.cc
 	cellaigs.cc
@@ -44,6 +49,8 @@ yosys_core(kernel
 	functional.h
 	gzip.cc
 	gzip.h
+	hashcons.h
+	hashcons_impl.h
 	hashlib.h
 	io.cc
 	io.h
@@ -55,9 +62,11 @@ yosys_core(kernel
 	log_help.cc
 	log_help.h
 	macc.h
+	matcher.h
 	mem.cc
 	mem.h
 	modtools.h
+	newcelltypes.cc
 	newcelltypes.h
 	pattern.h
 	qcsat.cc
@@ -68,6 +77,8 @@ yosys_core(kernel
 	rtlil_bufnorm.cc
 	rtlil.cc
 	rtlil.h
+	rtlil_twine_compat.h
+	rtlil_twine_compat_impl.h
 	satgen.cc
 	satgen.h
 	scopeinfo.cc
@@ -75,11 +86,15 @@ yosys_core(kernel
 	sexpr.cc
 	sexpr.h
 	sigtools.h
+	srcpool.cc
+	srcpool.h
 	tclapi.cc
 	threading.cc
 	threading.h
 	timinginfo.h
 	topo_scc.h
+	twine.cc
+	twine.h
 	unused_bits.h
 	utils.h
 	version.cc
@@ -115,7 +130,10 @@ yosys_core(kernel
 	DATA_DIR
 		include/kernel
 	DATA_FILES
-		binding.h
+		attributes/import_export.h
+		attributes/storage.h
+		attributes/target.h
+		attributes/transfer.h
 		bitpattern.h
 		cellaigs.h
 		celledges.h
@@ -130,6 +148,8 @@ yosys_core(kernel
 		ffmerge.h
 		fmt.h
 		gzip.h
+		hashcons.h
+		hashcons_impl.h
 		hashlib.h
 		io.h
 		json.h
@@ -140,12 +160,16 @@ yosys_core(kernel
 		qcsat.h
 		register.h
 		rtlil.h
+		rtlil_twine_compat.h
+		rtlil_twine_compat_impl.h
 		satgen.h
 		scopeinfo.h
 		sexpr.h
 		sigtools.h
+		srcpool.h
 		threading.h
 		timinginfo.h
+		twine.h
 		unused_bits.h
 		utils.h
 		yosys.h
@@ -181,6 +205,7 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY)
 		INCLUDE_DIRS
 			${pybind11_INCLUDE_DIR}
 		LIBRARIES
+			fmt::fmt
 			$<${YOSYS_ENABLE_READLINE}:PkgConfig::readline>
 			$<${YOSYS_ENABLE_EDITLINE}:PkgConfig::editline>
 			$<${YOSYS_ENABLE_TCL}:PkgConfig::tcl>

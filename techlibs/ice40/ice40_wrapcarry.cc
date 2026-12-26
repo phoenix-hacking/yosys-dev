@@ -18,17 +18,14 @@
  */
 
 #include "kernel/yosys.h"
-#include "kernel/sigtools.h"
+#include "kernel/attributes/import_export.h"
+#include "techlibs/ice40/ice40_wrapcarry.h"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-#include "techlibs/ice40/ice40_wrapcarry_pm.h"
-
-void create_ice40_wrapcarry(ice40_wrapcarry_pm &pm)
+void create_ice40_wrapcarry(Ice40Wrapcarry &pm, const Ice40Wrapcarry::Match &st)
 {
-	auto &st = pm.st_ice40_wrapcarry;
-
 #if 0
 	log("\n");
 	log("carry: %s\n", st.carry ? st.carry->name.unescape() : "--");
@@ -58,12 +55,14 @@ void create_ice40_wrapcarry(ice40_wrapcarry_pm &pm)
 	cell->setPort(ID::O, st.lut->getPort(ID::O));
 	cell->setParam(ID::LUT, st.lut->getParam(ID(LUT_INIT)));
 
-	for (const auto &a : st.carry->attributes)
-		cell->attributes[stringf("\\SB_CARRY.%s", a.first)] = a.second;
-	for (const auto &a : st.lut->attributes)
-		cell->attributes[stringf("\\SB_LUT4.%s", a.first)] = a.second;
-	cell->attributes[IdString{"\\SB_LUT4.name"}] = Const(st.lut->name.str());
-	if (st.carry->get_bool_attribute(ID::keep) || st.lut->get_bool_attribute(ID::keep))
+	TwinePool &twines = cell->twines();
+	for (auto &entry : export_attributes(st.carry))
+		import_attribute(cell, twines.add(stringf("\\SB_CARRY.%s", twines.str(entry.name))), entry.value);
+	for (auto &entry : export_attributes(st.lut))
+		import_attribute(cell, twines.add(stringf("\\SB_LUT4.%s", twines.str(entry.name))), entry.value);
+	cell->attributes.set_src(st.carry->attributes.has_src() ? st.carry->attributes.get_src() : st.lut->attributes.get_src());
+	import_attribute(cell, twines.add("\\SB_LUT4.name"), Const(st.lut->name.str()));
+	if (st.carry->attributes.get_bool(ID::keep) || st.lut->attributes.get_bool(ID::keep))
 		cell->attributes[ID::keep] = true;
 
 	pm.autoremove(st.carry);
@@ -109,9 +108,10 @@ struct Ice40WrapCarryPass : public Pass {
 		extra_args(args, argidx, design);
 
 		for (auto module : design->selected_modules()) {
-			if (!unwrap)
-				ice40_wrapcarry_pm(module, module->selected_cells()).run_ice40_wrapcarry(create_ice40_wrapcarry);
-			else {
+			if (!unwrap) {
+				MatchContext ctx(module);
+				Ice40Wrapcarry(ctx, module->selected_cells()).run(create_ice40_wrapcarry);
+			} else {
 				for (auto cell : module->selected_cells()) {
 					if (cell->type != ID($__ICE40_CARRY_WRAPPER))
 						continue;
@@ -122,30 +122,30 @@ struct Ice40WrapCarryPass : public Pass {
 					carry->setPort(ID::CI, cell->getPort(ID::CI));
 					carry->setPort(ID::CO, cell->getPort(ID::CO));
 					module->swap_names(carry, cell);
-					auto lut_name = cell->attributes.at(IdString{"\\SB_LUT4.name"}, Const(NEW_ID.str())).decode_string();
-					auto lut = module->addCell(lut_name, ID($lut));
+					TwinePool &twines = module->twines();
+					IdString lut_name_attr = twines.add("\\SB_LUT4.name");
+					std::optional<Const> lut_name = export_attribute(cell, lut_name_attr);
+					auto lut = lut_name
+						? module->addCell(lut_name->decode_string(), ID($lut))
+						: module->addCell(NEW_ID, ID($lut));
 					lut->setParam(ID::WIDTH, 4);
 					lut->setParam(ID::LUT, cell->getParam(ID::LUT));
 					auto I3 = cell->getPort(cell->getParam(ID(I3_IS_CI)).as_bool() ? ID::CI : ID(I3));
 					lut->setPort(ID::A, { I3, cell->getPort(ID::B), cell->getPort(ID::A), cell->getPort(ID(I0)) });
 					lut->setPort(ID::Y, cell->getPort(ID::O));
 
-					Const src;
-					for (const auto &a : cell->attributes)
-						if (a.first.begins_with("\\SB_CARRY.\\"))
-							carry->attributes[a.first.c_str() + strlen("\\SB_CARRY.")] = a.second;
-						else if (a.first.begins_with("\\SB_LUT4.\\"))
-							lut->attributes[a.first.c_str() + strlen("\\SB_LUT4.")] = a.second;
-						else if (a.first == ID::src)
-							src = a.second;
-						else if (a.first.in(IdString{"\\SB_LUT4.name"}, ID::keep, ID::module_not_derived, ID::src))
+					carry->attributes.set_src(cell->attributes.get_src());
+					lut->attributes.set_src(cell->attributes.get_src());
+					for (const auto &[name, value] : export_attributes(cell)) {
+						std::string aname = twines.str(name);
+						if (aname.starts_with("\\SB_CARRY.\\"))
+							import_attribute(carry, twines.add(aname.substr(strlen("\\SB_CARRY."))), value);
+						else if (aname.starts_with("\\SB_LUT4.\\"))
+							import_attribute(lut, twines.add(aname.substr(strlen("\\SB_LUT4."))), value);
+						else if (name.in(lut_name_attr, ID::keep, ID::module_not_derived, ID::src))
 							continue;
 						else
 							log_abort();
-
-					if (!src.empty()) {
-						carry->attributes.insert(std::make_pair(ID::src, src));
-						lut->attributes.insert(std::make_pair(ID::src, src));
 					}
 
 					module->remove(cell);

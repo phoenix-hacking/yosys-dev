@@ -69,6 +69,7 @@ struct AigerWriter
 	dict<SigBit, int> ywmap_clocks;
 	vector<Cell *> ywmap_asserts;
 	vector<Cell *> ywmap_assumes;
+	vector<Cell *> ywmap_lives;
 
 	int mkgate(int a0, int a1)
 	{
@@ -185,7 +186,7 @@ struct AigerWriter
 		// handle wires
 		for (auto wire : module->wires())
 		{
-			if (wire->attributes.count(ID::init)) {
+			if (wire->attributes.has(ID::init)) {
 				SigSpec initsig = sigmap(wire);
 				Const initval = wire->attributes.at(ID::init);
 				for (int i = 0; i < GetSize(wire) && i < GetSize(initval); i++)
@@ -208,12 +209,12 @@ struct AigerWriter
 			}
 
 			if (wire->width == 1) {
-				auto gclk_attr = wire->attributes.find(ID::replaced_by_gclk);
-				if (gclk_attr != wire->attributes.end()) {
+				if (wire->attributes.has(ID::replaced_by_gclk)) {
+					const Const &gclk_attr = wire->attributes.at(ID::replaced_by_gclk);
 					SigBit bit = sigmap(wire);
-					if (gclk_attr->second == State::S1)
+					if (gclk_attr == State::S1)
 						ywmap_clocks[bit] |= 1;
-					else if (gclk_attr->second == State::S0)
+					else if (gclk_attr == State::S0)
 						ywmap_clocks[bit] |= 2;
 				}
 			}
@@ -306,6 +307,7 @@ struct AigerWriter
 				unused_bits.erase(A);
 				unused_bits.erase(EN);
 				liveness.push_back(make_pair(A, EN));
+				ywmap_lives.push_back(cell);
 				continue;
 			}
 
@@ -617,7 +619,7 @@ struct AigerWriter
 
 			for (auto wire : module->wires())
 			{
-				if (wire->name[0] == '$')
+				if (!wire->name.isPublic())
 					continue;
 
 				SigSpec sig = sigmap(wire);
@@ -691,7 +693,7 @@ struct AigerWriter
 
 		for (auto wire : module->wires())
 		{
-			if (!verbose_map && wire->name[0] == '$')
+			if (!verbose_map && !wire->name.isPublic())
 				continue;
 
 			SigSpec sig = sigmap(wire);
@@ -779,7 +781,7 @@ struct AigerWriter
 				auto sig_qy = cell->getPort(cell->type.in(ID($anyconst), ID($anyseq)) ? ID::Y : ID::Q);
 				SigSpec sig = sigmap(sig_qy);
 
-				if (cell->get_bool_attribute(ID(clk2fflogic)))
+				if (cell->attributes.get_bool(ID(clk2fflogic)))
 					sig_qy = cell->getPort(ID::D); // For a clk2fflogic $_FF_ the named signal is the D input not the Q output
 
 				for (int i = 0; i < GetSize(sig_qy); i++) {
@@ -881,6 +883,12 @@ struct AigerWriter
 		json.name("assumes");
 		json.begin_array();
 		for (Cell *cell : ywmap_assumes)
+			json.value(witness_path(cell));
+		json.end_array();
+
+		json.name("lives");
+		json.begin_array();
+		for (Cell *cell : ywmap_lives)
 			json.value(witness_path(cell));
 		json.end_array();
 

@@ -18,6 +18,7 @@
  */
 
 #include "kernel/register.h"
+#include "kernel/rtlil.h"
 #include "kernel/sigtools.h"
 #include "kernel/log.h"
 #include <stdlib.h>
@@ -89,9 +90,9 @@ void apply_const(RTLIL::Module *mod, const RTLIL::SigSpec rspec, RTLIL::SigSpec 
 {
 	for (auto &action : cs->actions) {
 		if (unknown)
-			rspec.replace(action.first, RTLIL::SigSpec(RTLIL::State::Sm, action.second.size()), &rval);
+			rspec.replace(action.lhs, RTLIL::SigSpec(RTLIL::State::Sm, action.rhs.size()), &rval);
 		else
-			rspec.replace(action.first, action.second, &rval);
+			rspec.replace(action.lhs, action.rhs, &rval);
 	}
 
 	for (auto sw : cs->switches) {
@@ -209,13 +210,13 @@ void proc_arst(RTLIL::Module *mod, RTLIL::Process *proc, SigMap &assign_map)
 					arst_syncs.push_back(sync);
 					edge_syncs.erase(it);
 					for (auto &action : sync->actions) {
-						action.second = apply_reset(mod, proc, sync, assign_map, root_sig, polarity, action.second, action.first);
+						action.rhs = apply_reset(mod, proc, sync, assign_map, root_sig, polarity, action.rhs, action.lhs);
 					}
 					for (auto &memwr : sync->mem_write_actions) {
 						RTLIL::SigSpec en = apply_reset(mod, proc, sync, assign_map, root_sig, polarity, memwr.enable, memwr.enable);
 						if (!en.is_fully_zero()) {
 							log_error("Async reset %s causes memory write to %s.\n",
-									log_signal(sync->signal), memwr.memid.unescape());
+									log_signal(sync->signal), PooledName(mod, memwr.memid).unescape());
 						}
 						apply_reset(mod, proc, sync, assign_map, root_sig, polarity, memwr.address, memwr.address);
 						apply_reset(mod, proc, sync, assign_map, root_sig, polarity, memwr.data, memwr.data);
@@ -288,19 +289,22 @@ struct ProcArstPass : public Pass {
 		extra_args(args, argidx, design);
 		pool<Wire*> delete_initattr_wires;
 
+		IdString global_arst_ref = global_arst.empty() ? IdString::Null
+				: design->twines().find(global_arst);
+
 		for (auto mod : design->all_selected_modules()) {
 			SigMap assign_map(mod);
 			for (auto proc : mod->selected_processes()) {
 				proc_arst(mod, proc, assign_map);
-				if (global_arst.empty() || mod->wire(global_arst) == nullptr)
+				if (global_arst_ref == IdString::Null || mod->wire(global_arst_ref) == nullptr)
 					continue;
-				std::vector<RTLIL::SigSig> arst_actions;
+				std::vector<RTLIL::SyncAction> arst_actions;
 				for (auto sync : proc->syncs)
 					if (sync->type == RTLIL::SyncType::STp || sync->type == RTLIL::SyncType::STn)
 						for (auto &act : sync->actions) {
 							RTLIL::SigSpec arst_sig, arst_val;
-							for (auto &chunk : act.first.chunks())
-								if (chunk.wire && chunk.wire->attributes.count(ID::init)) {
+							for (auto &chunk : act.lhs.chunks())
+								if (chunk.wire && chunk.wire->attributes.has(ID::init)) {
 									RTLIL::SigSpec value = chunk.wire->attributes.at(ID::init);
 									value.extend_u0(chunk.wire->width, false);
 									arst_sig.append(chunk);
@@ -309,14 +313,14 @@ struct ProcArstPass : public Pass {
 								}
 							if (arst_sig.size()) {
 								log("Added global reset to process %s: %s <- %s\n",
-										proc->name.c_str(), log_signal(arst_sig), log_signal(arst_val));
-								arst_actions.push_back(RTLIL::SigSig(arst_sig, arst_val));
+										proc->name, log_signal(arst_sig), log_signal(arst_val));
+								arst_actions.push_back({arst_sig, arst_val, act.attributes.get_src()});
 							}
 						}
 				if (!arst_actions.empty()) {
 					RTLIL::SyncRule *sync = new RTLIL::SyncRule;
 					sync->type = global_arst_neg ? RTLIL::SyncType::ST0 : RTLIL::SyncType::ST1;
-					sync->signal = mod->wire(global_arst);
+					sync->signal = mod->wire(global_arst_ref);
 					sync->actions = arst_actions;
 					proc->syncs.push_back(sync);
 				}

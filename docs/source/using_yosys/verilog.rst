@@ -42,6 +42,10 @@ Verilog Attributes and non-standard features
   initialized memories. This effectively puts ``mem2reg`` on all memories that
   are written to in an ``initial`` block and are not ROMs.
 
+- The ``no_rw_check`` attribute on registers indicates that inferred memories
+  can have undefined behavior when read and write target the same address.
+  See :ref:`the chapter on memory handling <no_rw_check>`.
+
 - The ``nolatches`` attribute on modules or always-blocks prohibits the
   generation of logic-loops for latches. Instead all not explicitly assigned
   values default to x-bits. This does not affect clocked storage elements such
@@ -108,10 +112,18 @@ Verilog Attributes and non-standard features
   ``-top``. Other commands, such as `flatten` and various backends use this
   attribute to determine the top module.
 
-- The ``src`` attribute is set on cells and wires created by to the string
-  ``<hdl-file-name>:<line-number>`` by the HDL front-end and is then carried
-  through the synthesis. When entities are combined, a new \|-separated string
-  is created that contains all the strings from the original entities.
+- The ``src`` attribute records where an object comes from in the HDL source.
+  HDL front-ends set it on the modules, wires, cells and processes they create,
+  in the form ``<file-name>:<line>.<column>-<line>.<column>``.
+  An explicit ``(* src = "..." *)`` attribute in the source replaces this
+  location, and may use a shorter form such as ``<file-name>:<line>``.
+  Passes carry it in a specialized data structure through synthesis.
+  `write_verilog` writes it back out as a ``(* src = "..." *)`` attribute,
+  reconstructing it from the data structure. When objects are combined,
+  the result lists all original locations, separated by a vertical bar ``|``.
+  Commands that take attribute names, such as :yoscrypt:`select a:src=...`
+  and :yoscrypt:`setattr -set src ...`, read and write this location as if it
+  were an attribute.
 
 - The ``defaultvalue`` attribute is used to store default values for module
   inputs. The attribute is attached to the input wire by the HDL front-end when
@@ -172,7 +184,10 @@ Verilog Attributes and non-standard features
 - The frontend sets attributes ``always_comb``, ``always_latch`` and
   ``always_ff`` on processes derived from SystemVerilog style always blocks
   according to the type of the always. These are checked for correctness in
-  ``proc_dlatch``.
+  ``proc_dlatch``. Latches inferred from ``always_latch`` processes are exempt
+  from the ``proc -latches <info|warn|error>`` reporting policy, and the
+  generated latch cells carry the ``always_latch`` attribute, which also
+  exempts them from `check` ``-nolatches``.
 
 - The cell attribute ``wildcard_port_conns`` represents wildcard port
   connections (SystemVerilog ``.*``). These are resolved to concrete connections

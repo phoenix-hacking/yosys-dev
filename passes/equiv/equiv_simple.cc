@@ -45,18 +45,18 @@ struct EquivSimpleConfig : EquivBasicConfig {
 		}
 		return false;
 	}
-	static std::string help(const char* default_seq) {
-		return EquivBasicConfig::help(default_seq) +
-		"    -v\n"
-		"        verbose output\n"
-		"\n"
-		"    -short\n"
-		"        create shorter input cones that stop at shared nodes. This yields\n"
-		"        simpler SAT problems but sometimes fails to prove equivalence.\n"
-		"\n"
-		"    -nogroup\n"
-		"        disabling grouping of $equiv cells by output wire\n"
-		"\n";
+	static void help(const char* default_seq) {
+		EquivBasicConfig::help(default_seq);
+		log("    -v\n");
+		log("        verbose output\n");
+		log("\n");
+		log("    -short\n");
+		log("        create shorter input cones that stop at shared nodes. This yields\n");
+		log("        simpler SAT problems but sometimes fails to prove equivalence.\n");
+		log("\n");
+		log("    -nogroup\n");
+		log("        disabling grouping of $equiv cells by output wire\n");
+		log("\n");
 	}
 };
 
@@ -269,9 +269,7 @@ struct EquivSimpleWorker : public EquivWorker<EquivSimpleConfig>
 	}
 	void construct_ezsat(const pool<SigBit>& input_bits, int step)
 	{
-		log("ezsat\n");
 		if (cfg.set_assumes) {
-			log("yep assume\n");
 			if (cfg.verbose && step == cfg.max_seq) {
 				RTLIL::SigSpec assumes_a, assumes_en;
 				satgen.getAssumes(assumes_a, assumes_en, step+1);
@@ -308,7 +306,7 @@ struct EquivSimpleWorker : public EquivWorker<EquivSimpleConfig>
 			log("  Trying to prove $equiv cell %s:\n", cell);
 			log("    A = %s, B = %s, Y = %s\n", log_signal(bit_a), log_signal(bit_b), log_signal(cell->getPort(ID::Y)));
 		} else {
-			log("  Trying to prove $equiv for %s:", log_signal(cell->getPort(ID::Y)));
+			log("  Trying to prove $equiv for %s:\n", log_signal(cell->getPort(ID::Y)));
 		}
 
 		int step = cfg.max_seq;
@@ -345,7 +343,10 @@ struct EquivSimpleWorker : public EquivWorker<EquivSimpleConfig>
 			construct_ezsat(input_bits, step);
 
 			if (!ez->solve(ez_context)) {
-				log("%s", cfg.verbose ? "    Proved equivalence! Marking $equiv cell as proven.\n" : " success!\n");
+				std::string message = "    success!";
+				if (cfg.verbose)
+					message = "    Proved equivalence! Marking $equiv cell as proven.";
+				log("%s\n", message);
 				// Replace $equiv cell with a short
 				cell->setPort(ID::B, cell->getPort(ID::A));
 				ez->assume(ez->NOT(ez_context));
@@ -428,7 +429,7 @@ struct EquivSimplePass : public Pass {
 		log("\n");
 		log("This command tries to prove $equiv cells using a simple direct SAT approach.\n");
 		log("\n");
-		log("%s", EquivSimpleConfig::help("1"));
+		EquivSimpleConfig::help("1");
 		log("\n");
 	}
 	void execute(std::vector<std::string> args, Design *design) override
@@ -451,6 +452,7 @@ struct EquivSimplePass : public Pass {
 		ct.setup_stdcells();
 		ct.setup_internals_ff();
 		ct.setup_stdcells_mem();
+		ct.setup_design(design);
 
 		for (auto module : design->selected_modules())
 		{
@@ -483,7 +485,7 @@ struct EquivSimplePass : public Pass {
 				if (!ct.cell_known(cell->type))
 					continue;
 				for (auto &conn : cell->connections())
-					if (yosys_celltypes.cell_output(cell->type, conn.first))
+					if (ct.cell_output(cell->type, conn.first))
 						for (auto bit : sigmap(conn.second))
 							bit2driver[bit] = cell;
 			}

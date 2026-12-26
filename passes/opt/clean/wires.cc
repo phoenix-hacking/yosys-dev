@@ -83,9 +83,8 @@ struct ExactCellWires {
 int count_nontrivial_wire_attrs(RTLIL::Wire *w)
 {
 	int count = w->attributes.size();
-	count -= w->attributes.count(ID::src);
-	count -= w->attributes.count(ID::hdlname);
-	count -= w->attributes.count(ID::scopename);
+	count -= w->attributes.has(ID::hdlname);
+	count -= w->attributes.has(ID::scopename);
 	return count;
 }
 
@@ -130,7 +129,7 @@ bool compare_signals(const RTLIL::SigBit &s1, const RTLIL::SigBit &s2, const Sha
 	if (w1->port_output != w2->port_output)
 		return w2->port_output;
 
-	if (w1->name[0] != w2->name[0])
+	if (w1->name.isPublic() != w2->name.isPublic())
 		return w2->name.isPublic();
 
 	int attrs1 = count_nontrivial_wire_attrs(w1);
@@ -142,14 +141,14 @@ bool compare_signals(const RTLIL::SigBit &s1, const RTLIL::SigBit &s2, const Sha
 	return w2->name.lt_by_name(w1->name);
 }
 
-bool check_public_name(RTLIL::IdString id)
+bool check_public_name(RTLIL::Wire *wire)
 {
-	if (id.begins_with("$"))
+	if (!wire->name.isPublic())
 		return false;
-	const std::string &id_str = id.str();
-	if (id.begins_with("\\_") && (id.ends_with("_") || id_str.find("_[") != std::string::npos))
+	std::string name = wire->name.unescape();
+	if (name[0] == '_' && (name.back() == '_' || name.find("_[") != std::string::npos))
 		return false;
-	if (id_str.find(".$") != std::string::npos)
+	if (name.find(".$") != std::string::npos)
 		return false;
 	return true;
 }
@@ -204,15 +203,14 @@ static InitBits consume_inits(ShardedVector<RTLIL::Wire*> &initialized_wires, co
 {
 	InitBits init_bits;
 	for (RTLIL::Wire *initialized_wire : initialized_wires) {
-		auto it = initialized_wire->attributes.find(ID::init);
-		RTLIL::Const &val = it->second;
+		const RTLIL::Const &val = initialized_wire->attributes.at(ID::init);
 		SigSpec sig = assign_map(initialized_wire);
 		for (int i = 0; i < GetSize(val) && i < GetSize(sig); i++)
 			if (val[i] != State::Sx && sig[i].wire != nullptr) {
 				init_bits.values[sig[i]] = val[i];
 				init_bits.wires.insert(sig[i].wire);
 			}
-		initialized_wire->attributes.erase(it);
+		initialized_wire->attributes.erase(ID::init);
 	}
 	return init_bits;
 }
@@ -245,7 +243,7 @@ struct SigConnKinds {
 					if (clean_ctx.ct_reg(cell->type)) {
 						// Improve witness signal naming when clk2fflogic used
 						// see commit message e36c71b5
-						bool clk2fflogic = cell->get_bool_attribute(ID::clk2fflogic);
+						bool clk2fflogic = cell->attributes.get_bool(ID::clk2fflogic);
 						for (auto &[port, sig] : cell->connections())
 							if (clk2fflogic ? port == ID::D : clean_ctx.ct_all.cell_output(cell->type, port))
 								add_spec(raw_register_builder, ctx, sig);
@@ -363,13 +361,12 @@ DeferredUpdates analyse_connectivity(UsedSignals& used, SigConnKinds& sig_analys
 				actx.assign_map.apply(sig);
 				add_spec(conn_builder, ctx, sig);
 			}
-			if (wire->get_bool_attribute(ID::keep)) {
+			if (wire->attributes.get_bool(ID::keep)) {
 				RTLIL::SigSpec sig = RTLIL::SigSpec(wire);
 				actx.assign_map.apply(sig);
 				add_spec(conn_builder, ctx, sig);
 			}
-			auto it = wire->attributes.find(ID::init);
-			if (it != wire->attributes.end())
+			if (wire->attributes.has(ID::init))
 				deferred.initialized_wires.insert(ctx, wire);
 		}
 	});
@@ -398,7 +395,7 @@ struct WireDeleter {
 				log_assert(GetSize(s1) == GetSize(s2));
 
 				Const initval;
-				bool has_init_attribute = wire->attributes.count(ID::init);
+				bool has_init_attribute = wire->attributes.has(ID::init);
 				bool init_changed = false;
 				if (has_init_attribute)
 					initval = wire->attributes.at(ID::init);
@@ -412,10 +409,10 @@ struct WireDeleter {
 					if (wire->port_id == 0)
 						goto delete_this_wire;
 				} else
-				if (wire->port_id != 0 || wire->get_bool_attribute(ID::keep) || !initval.is_fully_undef()) {
+				if (wire->port_id != 0 || wire->attributes.get_bool(ID::keep) || !initval.is_fully_undef()) {
 					// do not delete anything with "keep" or module ports or initialized wires
 				} else
-				if (!purge_mode && check_public_name(wire->name) && (check_any(used_sig_analysis.raw_connected, s1) || check_any(used_sig_analysis.connected, s2) || s1 != s2)) {
+				if (!purge_mode && check_public_name(wire) && (check_any(used_sig_analysis.raw_connected, s1) || check_any(used_sig_analysis.connected, s2) || s1 != s2)) {
 					// do not get rid of public names unless in purge mode or if the wire is entirely unused, not even aliased
 				} else
 				if (!check_any(used_sig_analysis.raw_connected, s1)) {
@@ -467,7 +464,7 @@ struct WireDeleter {
 	int delete_wires(RTLIL::Module* mod, bool verbose) {
 		int deleted_and_unreported = 0;
 		for (auto wire : del_wires_queue) {
-			if (ys_debug() || (check_public_name(wire->name) && verbose))
+			if (ys_debug() || (check_public_name(wire) && verbose))
 				log_debug("  removing unused non-port wire %s.\n", wire->name);
 			else
 				deleted_and_unreported++;

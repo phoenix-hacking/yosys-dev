@@ -1,0 +1,14 @@
+yosys_pass(phoenix_asic
+	phoenix_analysis_mgr.cc
+	phoenix_egraph_opt.cc
+	phoenix_map_cache.cc
+	phoenix_asic_opt.cc
+	REQUIRES
+		libparse
+		libcache
+		dfflibmap
+		techmap
+		read_rtlil
+		write_rtlil
+		opt
+)

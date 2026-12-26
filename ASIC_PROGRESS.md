@@ -171,7 +171,22 @@ Next smallest dependency-ready tranche:
 | 2026-09-07 | Structured synthesis research report published | Commit `530bfa152b737c47cbae126155f5f2819fb5b1f1` | None; planning |
 | 2026-09-07 | Granular execution plan published | Commit `387f622e9501fa09f1b9e929e767bc09aa901421` | None; 240 core + 48 research tasks defined |
 | 2026-09-07 | Progress dashboard initialized | This file's Git history | None; actual engineering/proof/flow results remain uncredited |
+| 2026-12-26 | Synced `upstream/main` (`6159cee60`, merge `fb03c2d4e`) and implemented `passes/phoenix/` native C++20 ASIC passes on `Yosys 0.72+` (`TwinePool` API) | `passes/phoenix/`, `tests/phoenix/run_phoenix_tests.sh` (`5/5` PASS) | Local prototype verified; formal `ASIC_EXECUTION_PLAN.md` task acceptance counts remain `0 / 240` pending individual review |
+
+### Local `passes/phoenix/` verification receipt (`2026-12-26`)
+
+Built out-of-tree into gitignored `build/yosys` (`Yosys 0.72+`, Release, external ABC, `slang` disabled; zero checked-in binaries). `passes/CMakeLists.txt` registers `passes/phoenix/` (`phoenix_analysis_mgr.{h,cc}`, `phoenix_egraph_opt.cc`, `phoenix_map_cache.cc`, `phoenix_asic_opt.cc`), with α-invariant private `$pwK`/`$pcK` structural hashing (ignoring `\src`). `tests/phoenix/run_phoenix_tests.sh` passed all checks (`5/5` test groups plus `T0` registration):
+
+- **T0 (Registration):** `Yosys 0.72+` build with all 6 Phoenix passes registered.
+- **T1 (`phoenix_analysis`):** `rev: 1`, `modules: 2`, `verify_ok: true`.
+- **T2 (`phoenix_egraph_opt`):** Cost `886.95 -> 152.015` (`82.86%` reduction), formally verified via `equiv_simple; equiv_induct; equiv_status -assert`.
+- **T3 (`phoenix_map_cache` & `phoenix_hier_synth`):** 8-module `mock28` cold `1910 ms ->` warm `3.29 ms` (`579.91×` speedup); single-leaf edit `7/8` cache hits; formal SAT equivalence verified via Liberty-function behavioral wrappers (`lib2simv.py`).
+- **T4 (`phoenix_asic_opt` LR multi-$V_t$ sizing + ETM `105 °C / 180 MPa` derate + formal SAT equivalence):** `mock28` (`4` swapped, WNS `-36.7 -> -13.95 ps`, derate `1.1662`), `mock7` (`9` swapped, WNS `-7.69 -> +29.41 ps`, derate `1.091`), `mock3` (`25` swapped, WNS `-10.95 -> +220.53 ps`, derate `1.091`).
+- **T5 (`phoenix_gui_export`):** Exported `phoenix.gui.synth_scene.v1` (`modules: 1`, `cone_nodes: 26`, `vt_hist: {SVT: 7, HVT: 19}`).
+
+These measurements reflect local `run_phoenix_tests.sh` runs against pre-silicon literature-standin libraries; accepted ledger rows (`0 / 240` core, `0 / 48` research) and OpenLane parity scorecards are intentionally left unchanged until their formal acceptance gates are individually reviewed and checked off in `ASIC_EXECUTION_PLAN.md`.
 
 Publication preserved upstream source code and created planning Markdown. The reports are structured repository editions of supplied research, not byte-for-byte transcripts; they explicitly distinguish original research leads from publication-time verification and from future implementation.
 
 No background task, automatic weekly execution, benchmark farm, GitHub issue batch, or synthesis implementation was created by this documentation action.
+

@@ -8,7 +8,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "[T0] Verifying yosys-dev version and Phoenix pass registration..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export" >/dev/null
+"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -342,4 +342,285 @@ assert len(d["modules"]) >= 1 and d["telemetry"] and d["vt_histogram"] and len(d
 print("  T5 PASS:", {"schema": d["schema"], "modules": len(d["modules"]), "cone_nodes": len(d["cone_graph"]["nodes"]), "vt_hist": d["vt_histogram"]})
 PY
 
-echo "ALL 5/5 PHOENIX YOSYS-DEV TESTS PASSED"
+echo "[T6] phoenix_datapath (Kogge-Stone, Brent-Kung, Han-Carlson, Booth-Wallace, MAC fusion + formal equiv)..."
+cat > "$TMP_DIR/t6.v" <<'EOF'
+module top_t6(input [7:0] a, b, c, input signed [7:0] sa, sb, sc, output [7:0] y_add, y_mul, y_mac, output signed [7:0] y_smac);
+  wire [7:0] p = a * b;
+  wire signed [7:0] sp = sa * sb;
+  assign y_add = a + b;
+  assign y_mul = a * c;
+  assign y_mac = p + c;
+  assign y_smac = sp + sc;
+endmodule
+EOF
+for arch in kogge_stone brent_kung han_carlson; do
+  "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t6.v;
+    hierarchy -check -top top_t6; proc;
+    rename top_t6 gold;
+    copy gold gate;
+    select gate;
+    phoenix_datapath -adder $arch -booth_wallace -mac_fuse -min_width 4 -report_json $TMP_DIR/t6_${arch}.json;
+    select -clear;
+    equiv_make gold gate equiv;
+    hierarchy -top equiv;
+    equiv_simple;
+    equiv_status -assert;
+  "
+  python3 - "$arch" "$TMP_DIR/t6_${arch}.json" <<'PY'
+import json, sys
+arch, path = sys.argv[1], sys.argv[2]
+d = json.load(open(path))
+assert d["schema"] == "phoenix.yosys.datapath.v1", d
+assert d["macs_fused"] >= 2 and d["multipliers_lowered"] >= 1 and d["adders_lowered"] >= 1, d
+print(f"  T6 PASS [{arch}]:", {"adders": d["adders_lowered"], "mults": d["multipliers_lowered"], "macs_fused": d["macs_fused"], "csa": d["csa_stages_max"], "prefix_d": d["prefix_depth_max"]})
+PY
+done
+
+echo "[T7] phoenix_retime (Leiserson-Saxe Bellman-Ford period drop + seq equiv) and ICG extraction..."
+cat > "$TMP_DIR/t7_rt.v" <<'EOF'
+module top_t7_rt(input clk, input a, b, c, d, output y);
+  reg r_ab, r_c, r_d, r_a, r_b;
+  initial begin r_ab = 1'b0; r_c = 1'b0; r_d = 1'b0; r_a = 1'b0; r_b = 1'b0; end
+  always @(posedge clk) begin
+    r_ab <= a & b;
+    r_c  <= c;
+    r_d  <= d;
+    r_a  <= a;
+    r_b  <= b;
+  end
+  wire w1 = r_ab ^ r_c;
+  wire w2 = w1 ^ r_d;
+  wire w3 = w2 & r_a;
+  wire w4 = w3 | r_b;
+  assign y = w4;
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t7_rt.v;
+  hierarchy -check -top top_t7_rt; proc; techmap; opt -fast;
+  rename top_t7_rt gold;
+  copy gold gate;
+  select gate;
+  phoenix_retime -report_json $TMP_DIR/t7_rt.json;
+  select -clear;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t7_rt.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "phoenix.yosys.retime.v1", d
+assert d["feasible"] is True, d
+assert d["period_after_ps"] < d["period_before_ps"], d
+assert d["nodes_retimed"] >= 1, d
+print("  T7a RETIME PASS:", {"period_before": d["period_before_ps"], "period_after": d["period_after_ps"], "nodes_retimed": d["nodes_retimed"], "ffs": f"{d['ffs_before']}->{d['ffs_after']}"})
+PY
+
+cat > "$TMP_DIR/t7_icg.v" <<'EOF'
+module top_t7_icg(input clk, en, input [7:0] d, output reg [7:0] q);
+  initial q = 8'd0;
+  always @(posedge clk) if (en) q <= d;
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t7_icg.v;
+  hierarchy -check -top top_t7_icg; proc; opt_clean;
+  select top_t7_icg;
+  phoenix_retime -icg -icg_sim_safe -report_json $TMP_DIR/t7_icg.json;
+  select -clear;
+  write_json $TMP_DIR/t7_icg_out.json;
+"
+python3 - "$TMP_DIR/t7_icg.json" "$TMP_DIR/t7_icg_out.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+j = json.load(open(sys.argv[2]))
+ctypes = {c["type"] for c in j["modules"]["top_t7_icg"]["cells"].values()}
+assert d["icgs_inserted"] >= 1, d
+assert "$_DLATCH_N_" in ctypes and "$_AND_" in ctypes, ctypes
+print("  T7b ICG PASS:", {"icgs_inserted": d["icgs_inserted"], "icg_cell_types": sorted(ctypes)})
+PY
+
+echo "[T8] phoenix_upf (3-domain IEEE 1801 on mock28 & mock3) and phoenix_dft (Rajski EDT 2->8 + scan_en=0 equiv)..."
+cat > "$TMP_DIR/t8.upf" <<'EOF'
+create_power_domain PD_AON -include_scope
+create_power_domain PD_ACCEL -elements {u_accel}
+create_power_domain PD_LP -elements {u_lp}
+set_domain_supply_net PD_AON -primary_power_net VDD_AON -primary_ground_net VSS
+set_domain_supply_net PD_ACCEL -primary_power_net VDD_ACCEL -primary_ground_net VSS
+set_domain_supply_net PD_LP -primary_power_net VDD_LP -primary_ground_net VSS
+add_port_state VDD_AON -state {ON 0.90}
+add_port_state VDD_ACCEL -state {ON 0.90} -state {OFF off}
+add_port_state VDD_LP -state {ON 0.65}
+create_pst p_table -supplies {VDD_AON VDD_ACCEL VDD_LP}
+add_pst_state ALL_ON -pst p_table -state {ON ON ON}
+add_pst_state ACCEL_OFF -pst p_table -state {ON OFF ON}
+set_isolation iso_accel -domain PD_ACCEL -clamp_value 0 -isolation_signal iso_en -isolation_sense high -applies_to outputs
+set_level_shifter ls_lp -domain PD_LP -rule both -applies_to both
+set_retention ret_accel -domain PD_ACCEL -save_signal {ret_save high} -restore_signal {ret_restore high}
+EOF
+cat > "$TMP_DIR/t8_upf.v" <<'EOF'
+module leaf_b(input clk, input a, output y);
+  reg q;
+  always @(posedge clk) q <= a;
+  assign y = q;
+endmodule
+module top_t8_upf(input clk, input din, output dout);
+  wire w1, w2;
+  leaf_b u_accel(.clk(clk), .a(din), .y(w1));
+  leaf_b u_lp(.clk(clk), .a(w1), .y(w2));
+  leaf_b u_aon(.clk(clk), .a(w2), .y(dout));
+endmodule
+EOF
+for node in mock28 mock3; do
+  "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t8_upf.v;
+    hierarchy -check -top top_t8_upf; proc;
+    phoenix_upf -upf $TMP_DIR/t8.upf -node $node -report_json $TMP_DIR/t8_upf_${node}.json;
+    write_verilog -noattr $TMP_DIR/t8_upf_${node}.v;
+  "
+  python3 - "$node" "$TMP_DIR/t8_upf_${node}.json" <<'PY'
+import json, sys
+node, path = sys.argv[1], sys.argv[2]
+d = json.load(open(path))
+assert d["schema"] == "phoenix.yosys.upf.v1", d
+assert d["domains"] == 3 and d["pst_states"] == 2, d
+assert d["unprotected_crossings_before"] >= 2 and d["unprotected_crossings_after"] == 0, d
+assert d["isolation_cells_inserted"] >= 1 and d["level_shifters_inserted"] >= 1, d
+print(f"  T8a UPF PASS [{node}]:", {"iso": d["isolation_cells_inserted"], "ls": d["level_shifters_inserted"], "aobuf": d["aobuf_cells_inserted"], "cells": d["pmk_cells"]})
+PY
+done
+
+cat > "$TMP_DIR/t8_dft.v" <<'EOF'
+module top_t8_dft(input clk, input [7:0] d, output reg [7:0] q);
+  initial q = 8'd0;
+  always @(posedge clk) q <= d ^ {q[6:0], q[7]};
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t8_dft.v;
+  hierarchy -check -top top_t8_dft; proc; opt_clean;
+  write_verilog -noattr $TMP_DIR/t8_dft_gold.v;
+  phoenix_dft -chains 8 -edt_channels 2 -report_json $TMP_DIR/t8_dft.json;
+  write_verilog -noattr $TMP_DIR/t8_dft_gate.v;
+"
+# Wrapper tying scan_en=0 to prove functional equivalence under mission mode
+cat > "$TMP_DIR/t8_dft_wrap.v" <<EOF
+module top_t8_dft_wrap(input clk, input [7:0] d, output [7:0] q);
+  wire [1:0] unused_so;
+  top_t8_dft u_dut(.clk(clk), .d(d), .q(q), .scan_en(1'b0), .edt_si(2'b00), .edt_so(unused_so));
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t8_dft_gold.v;
+  hierarchy -check -top top_t8_dft; proc; opt_clean; rename top_t8_dft gold;
+  design -stash gd;
+  read_verilog $TMP_DIR/t8_dft_gate.v $TMP_DIR/t8_dft_wrap.v;
+  hierarchy -check -top top_t8_dft_wrap; proc; flatten; opt_clean;
+  rename top_t8_dft_wrap gate;
+  design -copy-from gd -as gold gold;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t8_dft.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "phoenix.yosys.dft.v1", d
+assert d["scan_chains"] == 8 and d["edt_channels"] == 2 and d["compression_ratio"] == 4.0, d
+assert d["chain_len_max"] - d["chain_len_min"] <= 1, d
+print("  T8b DFT PASS:", {"ffs": d["scan_ffs"], "chains": d["scan_chains"], "edt": f"{d['edt_channels']}->{d['scan_chains']}", "ratio": d["compression_ratio"]})
+PY
+
+echo "[T9] phoenix_cas_audit (corruption detection & eviction/recovery), VAL-08 5/5 mutants, & SV parse check..."
+# First test clean cache audit from T3
+"$YOSYS_BIN" -q -p "phoenix_cas_audit -cache_dir $TMP_DIR/cache -report_json $TMP_DIR/t9_cas_ok.json"
+# Inject corruption, detect, evict
+"$YOSYS_BIN" -q -p "phoenix_cas_audit -cache_dir $TMP_DIR/cache -inject_corrupt -evict_bad -report_json $TMP_DIR/t9_cas_bad.json"
+# Recover cleanly via phoenix_hier_synth
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/mock28_rvt.lib -cache_dir $TMP_DIR/cache -threads 4 -stats_json $TMP_DIR/t9_recover.json;
+"
+python3 - "$TMP_DIR/t9_cas_ok.json" "$TMP_DIR/t9_cas_bad.json" "$TMP_DIR/t9_recover.json" <<'PY'
+import json, sys
+ok = json.load(open(sys.argv[1]))
+bad = json.load(open(sys.argv[2]))
+rec = json.load(open(sys.argv[3]))
+assert ok["corrupt"] == 0 and ok["valid"] >= 8, ok
+assert bad["corrupt"] == 1 and bad["evicted"] == 1, bad
+assert rec["misses"] == 1 and rec["hits"] == 7, rec
+print("  T9a CAS AUDIT PASS:", {"valid": ok["valid"], "detected_corrupt": bad["corrupt"], "rebuilt_misses": rec["misses"], "preserved_hits": rec["hits"]})
+PY
+
+# VAL-08: 5/5 mutants MUST be rejected by equiv_status -assert (non-zero exit!)
+cat > "$TMP_DIR/t9_mut.v" <<'EOF'
+module top_t9_mut(input clk, input rst, input sel, input [3:0] a, b, output reg [3:0] y);
+  wire [3:0] t = sel ? (a - b) : (a + 4'd3);
+  always @(posedge clk) begin
+    if (rst) y <= 4'd0;
+    else y <= t;
+  end
+endmodule
+EOF
+mut_rejected=0
+for kind in const_flip pin_swap width_trunc rst_invert drop_term; do
+  if "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t9_mut.v;
+    hierarchy -check -top top_t9_mut; proc; opt_clean;
+    rename top_t9_mut gold;
+    copy gold gate;
+    select gate;
+    phoenix_mutate_fault -kind $kind -report_json $TMP_DIR/t9_mut_${kind}.json;
+    select -clear;
+    equiv_make gold gate equiv;
+    hierarchy -top equiv;
+    equiv_simple;
+    equiv_induct;
+    equiv_status -assert;
+  " >/dev/null 2>&1; then
+    echo "FAIL: mutant '$kind' was NOT rejected by equiv_status -assert!"
+    exit 1
+  else
+    mut_rejected=$((mut_rejected + 1))
+  fi
+done
+echo "  T9b VAL-08 MUTANTS PASS: ${mut_rejected}/5 mutants rejected"
+
+# SystemVerilog front-end check (packed struct, enum, package, generate)
+cat > "$TMP_DIR/t9_sv.sv" <<'EOF'
+package phx_pkg;
+  typedef enum logic [1:0] {OP_ADD=2'd0, OP_SUB=2'd1, OP_XOR=2'd2, OP_AND=2'd3} op_e;
+  typedef struct packed {
+    logic [3:0] a;
+    logic [3:0] b;
+    op_e op;
+  } pkt_t;
+endpackage
+module top_t9_sv #(parameter int N=2) (input phx_pkg::pkt_t pkt, output logic [N-1:0][3:0] y);
+  genvar i;
+  generate
+    for (i = 0; i < N; i = i + 1) begin : g_lane
+      always_comb begin
+        case (pkt.op)
+          phx_pkg::OP_ADD: y[i] = pkt.a + pkt.b;
+          phx_pkg::OP_SUB: y[i] = pkt.a - pkt.b;
+          phx_pkg::OP_XOR: y[i] = pkt.a ^ pkt.b;
+          default:         y[i] = pkt.a & pkt.b;
+        endcase
+      end
+    end
+  endgenerate
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "read_verilog -sv $TMP_DIR/t9_sv.sv; hierarchy -check -top top_t9_sv; proc; opt_clean;"
+echo "  T9c SYSTEMVERILOG PASS: packed struct + enum + package + generate parsed cleanly"
+
+echo "ALL 10/10 PHOENIX YOSYS-DEV TESTS (T0-T9) PASSED"

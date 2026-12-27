@@ -3,6 +3,9 @@ yosys_pass(phoenix_asic
 	phoenix_egraph_opt.cc
 	phoenix_map_cache.cc
 	phoenix_asic_opt.cc
+	phoenix_datapath_retime.cc
+	phoenix_upf_dft.cc
+	phoenix_cas_oracle.cc
 	REQUIRES
 		libparse
 		libcache

@@ -152,7 +152,30 @@ CacheOpResult map_single_module_cached(RTLIL::Design *design,
 	res.cache_key = key;
 
 	if (fs::exists(il_path) && fs::file_size(il_path) > 0) {
-		if (clone_mapped_module_from_cache(design, mod, il_path)) {
+		bool integrity_ok = true;
+		if (fs::exists(meta_path)) {
+			std::ifstream mfs(meta_path);
+			std::string mtxt((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+			const std::string tag = "\"il_sha256\":\"";
+			auto pos = mtxt.find(tag);
+			if (pos != std::string::npos) {
+				auto start = pos + tag.size();
+				auto end = mtxt.find('"', start);
+				if (end != std::string::npos) {
+					std::string expected_sha = mtxt.substr(start, end - start);
+					std::string actual_sha = sha256_file_hex(il_path.string());
+					if (!expected_sha.empty() && actual_sha != expected_sha) {
+						log_warning("phoenix_map_cache [%s]: SHA-256 mismatch for %.16s; evicting corrupted entry\n",
+						            res.module_name.c_str(), key.c_str());
+						std::error_code ec;
+						fs::remove(il_path, ec);
+						fs::remove(meta_path, ec);
+						integrity_ok = false;
+					}
+				}
+			}
+		}
+		if (integrity_ok && clone_mapped_module_from_cache(design, mod, il_path)) {
 			res.hit = true;
 			res.elapsed_ms = elapsed_ms_since(t0);
 			RTLIL::Module *nm = design->module(sum.name);
@@ -242,9 +265,11 @@ CacheOpResult map_single_module_cached(RTLIL::Design *design,
 	tel.map_cache_misses++;
 	tel.map_cache_cold_ms += res.elapsed_ms;
 
+	std::string il_sha256 = sha256_file_hex(il_path.string());
 	std::ostringstream meta;
 	meta << "{\"module\":\"" << json_escape(res.module_name)
 	     << "\",\"key\":\"" << key
+	     << "\",\"il_sha256\":\"" << il_sha256
 	     << "\",\"cold_ms\":" << res.elapsed_ms
 	     << ",\"cells\":" << res.cells_after << "}\n";
 	atomic_write_file(meta_path, meta.str());

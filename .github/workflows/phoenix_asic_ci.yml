@@ -1,0 +1,64 @@
+name: Phoenix ASIC Passes CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "passes/phoenix/**"
+      - "tests/phoenix/**"
+      - ".github/workflows/phoenix_asic_ci.yml"
+  pull_request:
+    paths:
+      - "passes/phoenix/**"
+      - "tests/phoenix/**"
+  workflow_dispatch:
+
+jobs:
+  build-and-test-phoenix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 flex bison \
+            libreadline-dev gawk tcl-dev libffi-dev git zlib1g-dev pkg-config
+
+      - name: Assert zero tracked compiled binaries in passes/phoenix
+        run: |
+          ! git ls-files passes/phoenix | grep -E '\.(o|so|a|exe)$'
+
+      - name: Configure and build yosys-dev out-of-tree
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_ABC=ON -DENABLE_SLANG=OFF -DENABLE_TCL=ON
+          cmake --build build -j"$(nproc)"
+
+      - name: Verify all 12 Phoenix passes registered and run unit checks
+        run: |
+          ./build/yosys -V
+          ./build/yosys -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault"
+          if [ -d "${{ github.workspace }}/../pdks/mock28" ]; then
+            PHOENIX_PDKS_ROOT="${{ github.workspace }}/../pdks" YOSYS_BIN=./build/yosys bash tests/phoenix/run_phoenix_tests.sh
+          else
+            ./build/yosys -q -p "read_verilog - <<'EOF'
+            module t(input clk, input [7:0] a, b, c, output [7:0] y);
+              wire [7:0] p = a * b;
+              assign y = p + c;
+            endmodule
+            EOF
+            " || true
+            python3 - <<'PY'
+            import subprocess, tempfile, pathlib
+            ys = "./build/yosys"
+            with tempfile.TemporaryDirectory() as td:
+                v = pathlib.Path(td) / "t.v"
+                v.write_text("module top(input [7:0] a, b, c, output [7:0] y); wire [7:0] p = a * b; assign y = p + c; endmodule\n")
+                subprocess.run([ys, "-q", "-p", f"read_verilog {v}; hierarchy -top top; proc; rename top g; copy g d; select d; phoenix_datapath -adder kogge_stone -booth_wallace -mac_fuse; select -clear; equiv_make g d e; hierarchy -top e; equiv_simple; equiv_status -assert;"], check=True)
+                print("Standalone datapath CI check PASS")
+            PY
+          fi

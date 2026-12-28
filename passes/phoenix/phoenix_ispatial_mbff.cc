@@ -49,8 +49,10 @@ struct FfBitDesc {
 	std::string d_pin;
 	std::string q_pin;
 	std::string rn_pin; // empty if no async clear
+	std::string sn_pin; // empty if no async preset
 	bool clk_neg = false;
 	bool rn_active_low = false;
+	bool sn_active_low = false;
 	bool has_preset = false;
 	bool q_inv = false;
 };
@@ -230,7 +232,17 @@ SpLiberty parse_sp_liberty(const std::string &path) {
 					fd.rn_pin = cl;
 				}
 			}
-			if (!rf.pre.empty()) fd.has_preset = true;
+			if (!rf.pre.empty()) {
+				fd.has_preset = true;
+				std::string pr = strip_ws_parens(rf.pre);
+				if (!pr.empty() && (pr[0] == '!' || pr[0] == '~')) {
+					fd.sn_active_low = true;
+					fd.sn_pin = pr.substr(1);
+				} else {
+					fd.sn_active_low = false;
+					fd.sn_pin = pr;
+				}
+			}
 			// Find Q output matching IQ (prefer non-inverted Q)
 			for (const auto &op : info.outputs) {
 				auto it = info.out_fn.find(op);
@@ -1604,15 +1616,33 @@ struct PhoenixMbffPass : public Pass {
 					const auto &fb = c.ff_bits[b];
 					std::string iq = "iq" + std::to_string(b);
 					vs << "  reg " << iq << ";\n";
-					if (!fb.rn_pin.empty()) {
+					std::string clk_edge = fb.clk_neg ? ("negedge " + fb.clk_pin) : ("posedge " + fb.clk_pin);
+					if (!fb.rn_pin.empty() && !fb.sn_pin.empty()) {
+						std::string r_edge = fb.rn_active_low ? ("negedge " + fb.rn_pin) : ("posedge " + fb.rn_pin);
+						std::string r_cond = fb.rn_active_low ? ("!" + fb.rn_pin) : fb.rn_pin;
+						std::string s_edge = fb.sn_active_low ? ("negedge " + fb.sn_pin) : ("posedge " + fb.sn_pin);
+						std::string s_cond = fb.sn_active_low ? ("!" + fb.sn_pin) : fb.sn_pin;
+						vs << "  always @(" << clk_edge << " or " << r_edge << " or " << s_edge << ") begin\n"
+						   << "    if (" << r_cond << ") " << iq << " <= 1'b0;\n"
+						   << "    else if (" << s_cond << ") " << iq << " <= 1'b1;\n"
+						   << "    else " << iq << " <= " << fb.d_pin << ";\n"
+						   << "  end\n";
+					} else if (!fb.rn_pin.empty()) {
 						std::string edge = fb.rn_active_low ? ("negedge " + fb.rn_pin) : ("posedge " + fb.rn_pin);
 						std::string cond = fb.rn_active_low ? ("!" + fb.rn_pin) : fb.rn_pin;
-						vs << "  always @(posedge " << fb.clk_pin << " or " << edge << ") begin\n"
+						vs << "  always @(" << clk_edge << " or " << edge << ") begin\n"
 						   << "    if (" << cond << ") " << iq << " <= 1'b0;\n"
 						   << "    else " << iq << " <= " << fb.d_pin << ";\n"
 						   << "  end\n";
+					} else if (!fb.sn_pin.empty()) {
+						std::string edge = fb.sn_active_low ? ("negedge " + fb.sn_pin) : ("posedge " + fb.sn_pin);
+						std::string cond = fb.sn_active_low ? ("!" + fb.sn_pin) : fb.sn_pin;
+						vs << "  always @(" << clk_edge << " or " << edge << ") begin\n"
+						   << "    if (" << cond << ") " << iq << " <= 1'b1;\n"
+						   << "    else " << iq << " <= " << fb.d_pin << ";\n"
+						   << "  end\n";
 					} else {
-						vs << "  always @(posedge " << fb.clk_pin << ") " << iq << " <= " << fb.d_pin << ";\n";
+						vs << "  always @(" << clk_edge << ") " << iq << " <= " << fb.d_pin << ";\n";
 					}
 					vs << "  assign " << fb.q_pin << " = " << (fb.q_inv ? "~" : "") << iq << ";\n";
 					for (const auto &op : c.outputs) {

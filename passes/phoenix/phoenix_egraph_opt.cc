@@ -623,6 +623,9 @@ ModuleEGraphStats optimize_module_egraph(RTLIL::Module *mod, CostMode mode, int 
 			roots.emplace_back(c, cid);
 	}
 
+	// Bail out without mutating module if hitting max_nodes prevented lowering every candidate
+	if (roots.size() != candidates.size()) return st;
+
 	// Run equality saturation
 	eg.saturate(max_iters);
 	st.eclasses = eg.classes.size();
@@ -646,7 +649,7 @@ ModuleEGraphStats optimize_module_egraph(RTLIL::Module *mod, CostMode mode, int 
 		return c;
 	};
 
-	// Determine externally observable candidate outputs (referenced by ports, connections, or non-candidate cells)
+	// Determine externally observable candidate outputs (referenced by ports, non-candidate cells, or opaque VAR slices/concats)
 	pool<RTLIL::Cell*> cand_set(candidates.begin(), candidates.end());
 	pool<RTLIL::SigBit> ext_bits;
 	for (auto *w : mod->wires())
@@ -657,6 +660,9 @@ ModuleEGraphStats optimize_module_egraph(RTLIL::Module *mod, CostMode mode, int 
 		for (const auto &kv : c->connections())
 			for (auto b : sigmap(kv.second)) ext_bits.insert(b);
 	}
+	for (const auto &vs : var_sigs)
+		for (auto b : vs)
+			if (b.wire) ext_bits.insert(b);
 	std::vector<std::pair<RTLIL::Cell*, int>> live_roots;
 	for (auto &[c, cid] : roots) {
 		bool is_ext = false;

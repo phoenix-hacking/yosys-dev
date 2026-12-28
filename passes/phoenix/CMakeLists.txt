@@ -9,6 +9,8 @@ yosys_pass(phoenix_asic
 	phoenix_mig_xag.cc
 	phoenix_ispatial_mbff.cc
 	phoenix_eco_patch.cc
+	phoenix_cut_mapper.cc
+	phoenix_csa_share.cc
 	REQUIRES
 		libparse
 		libcache

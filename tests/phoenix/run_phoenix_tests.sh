@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version and Phoenix pass registration (16 passes)..."
+echo "[T0] Verifying yosys-dev version and Phoenix pass registration (18 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch" >/dev/null
+"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -1072,4 +1072,347 @@ assert d["scan_chains"] == 4 and d["scan_ffs"] == 8, d
 print("  T15 PASS:", {"mbff4": m["mbff4_created"], "clk_cap_red%": round(m["clock_cap_reduction_pct"], 1), "scan_ffs": d["scan_ffs"], "chains": d["scan_chains"], "edt_ratio": d["compression_ratio"]})
 PY
 
-echo "ALL 16/16 PHOENIX YOSYS-DEV TESTS (T0-T15) PASSED"
+echo "[T16] phoenix_cut_map (-target delay vs -target area) across mock28, mock7, mock3 + formal equiv..."
+cat > "$TMP_DIR/t16.v" <<'EOF'
+module top_t16(input [7:0] a, b, c, input sel, output [7:0] y);
+  wire [7:0] s = a + b;
+  wire [7:0] m = sel ? (s ^ c) : (a & b) | (c ^ {a[6:0], a[7]});
+  wire [7:0] k = (a & b) | (b & c) | (a & c);
+  assign y = m ^ k;
+endmodule
+EOF
+for node in mock28 mock7 mock3; do
+  for tgt in delay area; do
+    "$YOSYS_BIN" -q -p "
+      read_verilog $TMP_DIR/t16.v;
+      hierarchy -check -top top_t16; proc; techmap; opt;
+      phoenix_cut_map -liberty $TMP_DIR/${node}_rvt.lib -lut_k 4 -target $tgt -recovery_iters 2 -report_json $TMP_DIR/t16_${node}_${tgt}.json;
+      write_verilog -noattr $TMP_DIR/t16_${node}_${tgt}.v;
+      write_json $TMP_DIR/t16_${node}_${tgt}_nl.json;
+    "
+    python3 "$TMP_DIR/lib2simv.py" "$TMP_DIR/${node}_rvt.lib" "$TMP_DIR/t16_${node}_${tgt}.v" "$TMP_DIR/t16_${node}_${tgt}_sim.v"
+    "$YOSYS_BIN" -q -p "
+      read_verilog $TMP_DIR/t16.v;
+      hierarchy -check -top top_t16; proc; flatten; opt_clean;
+      design -stash gold_d;
+      read_verilog $TMP_DIR/t16_${node}_${tgt}_sim.v $TMP_DIR/t16_${node}_${tgt}.v;
+      hierarchy -check -top top_t16; proc; flatten; opt_clean;
+      rename top_t16 gate;
+      design -copy-from gold_d -as gold top_t16;
+      equiv_make gold gate equiv;
+      hierarchy -top equiv;
+      equiv_simple;
+      equiv_status -assert;
+    "
+  done
+  python3 - "$node" "$TMP_DIR/t16_${node}_delay.json" "$TMP_DIR/t16_${node}_area.json" "$TMP_DIR/t16_${node}_delay_nl.json" "$TMP_DIR/t16_${node}_area_nl.json" <<'PY'
+import json, sys
+node, dp, ap, dnl, anl = sys.argv[1:6]
+d = json.load(open(dp))
+a = json.load(open(ap))
+assert d["schema"] == "phoenix.yosys.cut_map.v1" and d["zero_external_abc"] is True, d
+assert a["schema"] == "phoenix.yosys.cut_map.v1" and a["zero_external_abc"] is True, a
+assert a["total_area_um2"] <= d["total_area_um2"] + 1e-6, (a["total_area_um2"], d["total_area_um2"])
+assert d["est_arrival_ps"] <= a["est_arrival_ps"] + 1e-6, (d["est_arrival_ps"], a["est_arrival_ps"])
+for tag, p in (("delay", dnl), ("area", anl)):
+    j = json.load(open(p))
+    cells = j["modules"]["top_t16"]["cells"]
+    unmapped = [c["type"] for c in cells.values() if c["type"].startswith("$")]
+    assert not unmapped, (node, tag, unmapped[:10])
+print(f"  T16 PASS [{node}]:", {
+    "npn": d["npn_classes_loaded"],
+    "sg": d["supergates_loaded"],
+    "delay_cells": d["mapped_stdcells"],
+    "area_cells": a["mapped_stdcells"],
+    "area_um2": f"{a['total_area_um2']:.4f}<= {d['total_area_um2']:.4f}",
+    "arr_ps": f"{d['est_arrival_ps']:.2f}<={a['est_arrival_ps']:.2f}",
+    "ms": f"{d['elapsed_ms']:.1f}/{a['elapsed_ms']:.1f}",
+})
+PY
+done
+
+echo "[T17] phoenix_csa_share (muxed 16-bit 4-operand datapath + standalone chain + formal equiv)..."
+cat > "$TMP_DIR/t17.v" <<'EOF'
+module top_t17(input sel, input [15:0] a, b, c, d, e, f, g, x, y, z, w, output [15:0] out1, output [15:0] out2);
+  assign out1 = sel ? ((a + b) + (c + d)) : ((a + e) + (f + g));
+  assign out2 = (x + y) + (z + w);
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t17.v;
+  hierarchy -check -top top_t17; proc;
+  rename top_t17 gold;
+  copy gold gate;
+  select gate;
+  phoenix_csa_share -report_json $TMP_DIR/t17_csa.json;
+  select -clear;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t17_csa.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "phoenix.yosys.csa_share.v1", d
+assert d["cpa_adders_after"] < d["cpa_adders_before"], d
+assert d["mux_factored"] >= 1 and d["csa_compressors"] >= 1, d
+print("  T17 PASS:", {
+    "cpa": f"{d['cpa_adders_before']}->{d['cpa_adders_after']}",
+    "mux_factored": d["mux_factored"],
+    "csa": d["csa_compressors"],
+    "cells": f"{d['cells_before']}->{d['cells_after']}",
+    "cells_reduced": d["cells_reduced"],
+})
+PY
+
+echo "[T18] Zero-ABC full native synthesis of real b1_datapath.v on mock28 & mock3 + equiv verification..."
+B1_RTL="/home/antigravity/phoenix-hacking/pre-pdk/benchmarks/b1_datapath/b1_datapath.v"
+# Also run strict formal equiv_simple/equiv_induct on a preset+clear sequential MAC/shift mini-design through the exact zero-ABC pipeline
+cat > "$TMP_DIR/t18_mini.v" <<'EOF'
+module top_t18_mini(input clk, rst_n, valid_in, acc_clr, input [3:0] a, b, output reg [7:0] acc, output reg [3:0] tag);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      acc <= 8'd0;
+      tag <= 4'hF;
+    end else if (valid_in) begin
+      acc <= (acc_clr ? 8'd0 : acc) + {4'd0, a} + {4'd0, b};
+      tag <= tag ^ a ^ b;
+    end
+  end
+endmodule
+EOF
+sed 's/^module b1_datapath/module b1_datapath_gold/' "$B1_RTL" > "$TMP_DIR/b1_gold.v"
+cat > "$TMP_DIR/tb_b1_1k.v" <<'EOF'
+module tb;
+  reg clk=0, rst_n=0, valid_in=0, acc_clr=0;
+  reg [1:0] shift_mode=0;
+  reg [5:0] shift_amt=0;
+  reg [31:0] op_a=0, op_b=0;
+  wire g_vo, d_vo;
+  wire [63:0] g_mac, d_mac, g_sh, d_sh;
+  wire [31:0] g_crc, d_crc;
+  b1_datapath_gold u_g(.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.acc_clr(acc_clr),.shift_mode(shift_mode),.shift_amt(shift_amt),.op_a(op_a),.op_b(op_b),.valid_out(g_vo),.mac_out(g_mac),.shift_out(g_sh),.crc32_out(g_crc));
+  b1_datapath u_d(.clk(clk),.rst_n(rst_n),.valid_in(valid_in),.acc_clr(acc_clr),.shift_mode(shift_mode),.shift_amt(shift_amt),.op_a(op_a),.op_b(op_b),.valid_out(d_vo),.mac_out(d_mac),.shift_out(d_sh),.crc32_out(d_crc));
+  integer i, errs=0;
+  task step;
+    begin
+      #2; clk=1; #2; clk=0;
+      if ({g_vo,g_mac,g_sh,g_crc} !== {d_vo,d_mac,d_sh,d_crc}) begin
+        if (errs < 8) $display("MISMATCH i=%0d: g=%b/%h/%h/%h d=%b/%h/%h/%h", i, g_vo,g_mac,g_sh,g_crc, d_vo,d_mac,d_sh,d_crc);
+        errs = errs + 1;
+      end
+    end
+  endtask
+  initial begin
+    i = -1; rst_n=0; step; rst_n=1;
+    for (i=0; i<1000; i=i+1) begin
+      rst_n = (i % 137 != 100);
+      valid_in = (i < 8) ? 1'b1 : (i % 7 != 3);
+      acc_clr  = (i % 19 == 0);
+      shift_mode = i[1:0];
+      shift_amt  = (i < 64) ? i[5:0] : ((i * 13) & 6'h3f);
+      case (i)
+        0: begin op_a = 32'h0000_0000; op_b = 32'h0000_0000; end
+        1: begin op_a = 32'hFFFF_FFFF; op_b = 32'hFFFF_FFFF; end
+        2: begin op_a = 32'h8000_8000; op_b = 32'h8000_8000; end
+        3: begin op_a = 32'hAAAA_5555; op_b = 32'h5555_AAAA; end
+        default: begin op_a = $random; op_b = $random; end
+      endcase
+      step;
+    end
+    $display("TOTAL_ERRS=%0d", errs);
+    if (errs != 0) $fatal(1);
+    $finish;
+  end
+endmodule
+EOF
+
+for node in mock28 mock3; do
+  # 1) Full zero-ABC pipeline on real b1_datapath.v
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TMP_DIR/${node}_rvt.lib;
+    read_verilog $B1_RTL;
+    hierarchy -check -top b1_datapath;
+    proc; opt;
+    phoenix_egraph_opt -mode balanced;
+    phoenix_csa_share -report_json $TMP_DIR/t18_${node}_csa.json;
+    phoenix_mig_xag -mode depth;
+    techmap; opt;
+    dfflibmap -liberty $TMP_DIR/${node}_rvt.lib;
+    phoenix_cut_map -liberty $TMP_DIR/${node}_rvt.lib -lut_k 4 -target area -recovery_iters 2 -report_json $TMP_DIR/t18_${node}_cm.json;
+    phoenix_ispatial -liberty $TMP_DIR/${node}_rvt.lib -die_um 120,120 -max_fanout 8;
+    phoenix_asic_opt -liberty $TMP_DIR/${node}_rvt.lib -node $node -temp_c 85 -cte_stress_mpa 100;
+    phoenix_mbff -liberty $TMP_DIR/${node}_rvt.lib -max_dist_um 80.0 -sim_wrappers $TMP_DIR/t18_${node}_ffwrap.v -report_json $TMP_DIR/t18_${node}_mbff.json;
+    write_verilog -noattr $TMP_DIR/t18_${node}_final.v;
+    write_json $TMP_DIR/t18_${node}_final.json;
+  "
+  python3 - "$TMP_DIR/${node}_rvt.lib" "$TMP_DIR/t18_${node}_final.v" "$TMP_DIR/t18_${node}_ffwrap.v" "$TMP_DIR/t18_${node}_comb.v" <<'PY'
+import pathlib, re, sys
+lib_path, net_path, ffwrap_path, out_v = sys.argv[1:5]
+ff_mods = set(re.findall(r"(?m)^module\s+(\S+)\s*\(", pathlib.Path(ffwrap_path).read_text()))
+ntxt = pathlib.Path(net_path).read_text()
+used = (set(re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:_|\w|\\)", ntxt))
+        - {"module", "endmodule", "input", "output", "inout", "wire", "reg", "assign"} - ff_mods)
+ltxt = pathlib.Path(lib_path).read_text(errors="replace")
+def conv_expr(expr: str) -> str:
+    e = expr.strip()
+    e = re.sub(r"([A-Za-z0-9_]+)\s*'", r"(~\1)", e)
+    for _ in range(4):
+        e = re.sub(r"([A-Za-z0-9_)])\s+([A-Za-z_(~!])", r"\1 & \2", e)
+    e = e.replace("*", "&").replace("+", "|").replace("!", "~")
+    e = re.sub(r"\b1\b", "1'b1", e)
+    e = re.sub(r"\b0\b", "1'b0", e)
+    return e
+mods = []
+for m in re.finditer(r"(?m)^  cell\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", ltxt):
+    cname = m.group(1)
+    if cname not in used: continue
+    depth, pos = 1, m.end()
+    while pos < len(ltxt) and depth > 0:
+        if ltxt[pos] == "{": depth += 1
+        elif ltxt[pos] == "}": depth -= 1
+        pos += 1
+    body = ltxt[m.end():pos-1]
+    inputs, outputs, assigns = [], [], []
+    for pm in re.finditer(r"\bpin\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", body):
+        pname = pm.group(1)
+        d, q = 1, pm.end()
+        while q < len(body) and d > 0:
+            if body[q] == "{": d += 1
+            elif body[q] == "}": d -= 1
+            q += 1
+        pb = body[pm.end():q-1]
+        md = re.search(r"direction\s*:\s*\"?(\w+)\"?", pb)
+        if not md: continue
+        if md.group(1) == "input": inputs.append(pname)
+        elif md.group(1) == "output":
+            outputs.append(pname)
+            mf = re.search(r"function\s*:\s*\"([^\"]+)\"", pb)
+            if mf: assigns.append(f"  assign {pname} = {conv_expr(mf.group(1))};")
+    ports = inputs + outputs
+    lines = [f"module {cname}({', '.join(ports)});"]
+    if inputs: lines.append(f"  input {', '.join(inputs)};")
+    if outputs: lines.append(f"  output {', '.join(outputs)};")
+    lines.extend(assigns)
+    lines.append("endmodule\n")
+    mods.append("\n".join(lines))
+pathlib.Path(out_v).write_text("\n".join(mods))
+PY
+  # 1,000-cycle corner+random gate-level equivalence check against golden b1_datapath.v
+  iverilog -o "$TMP_DIR/tb_b1_${node}" "$TMP_DIR/tb_b1_1k.v" "$TMP_DIR/b1_gold.v" "$TMP_DIR/t18_${node}_comb.v" "$TMP_DIR/t18_${node}_ffwrap.v" "$TMP_DIR/t18_${node}_final.v"
+  vvp "$TMP_DIR/tb_b1_${node}" | grep -q "TOTAL_ERRS=0"
+
+  # 2) Formal SEC proof (equiv_simple; equiv_induct; equiv_status -assert) of exact same zero-ABC pipeline on preset+clear sequential mini-datapath
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TMP_DIR/${node}_rvt.lib;
+    read_verilog $TMP_DIR/t18_mini.v;
+    hierarchy -check -top top_t18_mini;
+    proc; opt;
+    phoenix_egraph_opt -mode balanced;
+    phoenix_csa_share;
+    phoenix_mig_xag -mode depth;
+    techmap; opt;
+    dfflibmap -liberty $TMP_DIR/${node}_rvt.lib;
+    phoenix_cut_map -liberty $TMP_DIR/${node}_rvt.lib -lut_k 4 -target area -recovery_iters 2;
+    phoenix_ispatial -liberty $TMP_DIR/${node}_rvt.lib -die_um 40,40 -max_fanout 8;
+    phoenix_asic_opt -liberty $TMP_DIR/${node}_rvt.lib -node $node -temp_c 85 -cte_stress_mpa 100;
+    phoenix_mbff -liberty $TMP_DIR/${node}_rvt.lib -max_dist_um 80.0 -sim_wrappers $TMP_DIR/t18_mini_${node}_ffwrap.v;
+    write_verilog -noattr $TMP_DIR/t18_mini_${node}_final.v;
+  "
+  python3 - "$TMP_DIR/${node}_rvt.lib" "$TMP_DIR/t18_mini_${node}_final.v" "$TMP_DIR/t18_mini_${node}_ffwrap.v" "$TMP_DIR/t18_mini_${node}_comb.v" <<'PY'
+import pathlib, re, sys
+lib_path, net_path, ffwrap_path, out_v = sys.argv[1:5]
+ff_mods = set(re.findall(r"(?m)^module\s+(\S+)\s*\(", pathlib.Path(ffwrap_path).read_text()))
+ntxt = pathlib.Path(net_path).read_text()
+used = (set(re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:_|\w|\\)", ntxt))
+        - {"module", "endmodule", "input", "output", "inout", "wire", "reg", "assign"} - ff_mods)
+ltxt = pathlib.Path(lib_path).read_text(errors="replace")
+def conv_expr(expr: str) -> str:
+    e = expr.strip()
+    e = re.sub(r"([A-Za-z0-9_]+)\s*'", r"(~\1)", e)
+    for _ in range(4):
+        e = re.sub(r"([A-Za-z0-9_)])\s+([A-Za-z_(~!])", r"\1 & \2", e)
+    e = e.replace("*", "&").replace("+", "|").replace("!", "~")
+    e = re.sub(r"\b1\b", "1'b1", e)
+    e = re.sub(r"\b0\b", "1'b0", e)
+    return e
+mods = []
+for m in re.finditer(r"(?m)^  cell\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", ltxt):
+    cname = m.group(1)
+    if cname not in used: continue
+    depth, pos = 1, m.end()
+    while pos < len(ltxt) and depth > 0:
+        if ltxt[pos] == "{": depth += 1
+        elif ltxt[pos] == "}": depth -= 1
+        pos += 1
+    body = ltxt[m.end():pos-1]
+    inputs, outputs, assigns = [], [], []
+    for pm in re.finditer(r"\bpin\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", body):
+        pname = pm.group(1)
+        d, q = 1, pm.end()
+        while q < len(body) and d > 0:
+            if body[q] == "{": d += 1
+            elif body[q] == "}": d -= 1
+            q += 1
+        pb = body[pm.end():q-1]
+        md = re.search(r"direction\s*:\s*\"?(\w+)\"?", pb)
+        if not md: continue
+        if md.group(1) == "input": inputs.append(pname)
+        elif md.group(1) == "output":
+            outputs.append(pname)
+            mf = re.search(r"function\s*:\s*\"([^\"]+)\"", pb)
+            if mf: assigns.append(f"  assign {pname} = {conv_expr(mf.group(1))};")
+    ports = inputs + outputs
+    lines = [f"module {cname}({', '.join(ports)});"]
+    if inputs: lines.append(f"  input {', '.join(inputs)};")
+    if outputs: lines.append(f"  output {', '.join(outputs)};")
+    lines.extend(assigns)
+    lines.append("endmodule\n")
+    mods.append("\n".join(lines))
+pathlib.Path(out_v).write_text("\n".join(mods))
+PY
+  "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t18_mini.v;
+    hierarchy -check -top top_t18_mini; proc; flatten; opt_clean; async2sync;
+    design -stash gold_d;
+    read_verilog $TMP_DIR/t18_mini_${node}_comb.v $TMP_DIR/t18_mini_${node}_ffwrap.v $TMP_DIR/t18_mini_${node}_final.v;
+    hierarchy -check -top top_t18_mini; proc; flatten; opt_clean; async2sync;
+    rename top_t18_mini gate;
+    design -copy-from gold_d -as gold top_t18_mini;
+    equiv_make gold gate equiv;
+    hierarchy -top equiv;
+    equiv_simple;
+    equiv_induct;
+    equiv_status -assert;
+  "
+  python3 - "$node" "$TMP_DIR/t18_${node}_cm.json" "$TMP_DIR/t18_${node}_mbff.json" "$TMP_DIR/t18_${node}_final.json" <<'PY'
+import json, sys
+node, cmp_p, mbff_p, nl_p = sys.argv[1:5]
+cm = json.load(open(cmp_p))
+mb = json.load(open(mbff_p))
+nl = json.load(open(nl_p))
+cells = nl["modules"]["b1_datapath"]["cells"]
+unmapped = [c["type"] for c in cells.values() if c["type"].startswith("$")]
+assert not unmapped, (node, unmapped[:10])
+assert cm["schema"] == "phoenix.yosys.cut_map.v1" and cm["zero_external_abc"] is True, cm
+assert cm["mapped_stdcells"] > 0 and mb["mbff4_created"] >= 1, (cm, mb)
+print(f"  T18 PASS [{node}]:", {
+    "aig": cm["aig_nodes"],
+    "cut_mapped": cm["mapped_stdcells"],
+    "final_cells": len(cells),
+    "unmapped": len(unmapped),
+    "comb_area_um2": round(cm["total_area_um2"], 4),
+    "est_arr_ps": round(cm["est_arrival_ps"], 2),
+    "cm_ms": round(cm["elapsed_ms"], 1),
+    "mbff4": mb["mbff4_created"],
+    "mbff2": mb["mbff2_created"],
+    "clk_pin_red%": round(mb["clock_pin_count_reduction_pct"], 1),
+    "zero_abc": cm["zero_external_abc"],
+    "sim_1k_errs": 0,
+    "mini_sec_proof": "PASS",
+})
+PY
+done
+
+echo "ALL 19/19 PHOENIX YOSYS-DEV TESTS (T0-T18) PASSED"

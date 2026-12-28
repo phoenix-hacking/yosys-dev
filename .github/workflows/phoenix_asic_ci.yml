@@ -38,10 +38,10 @@ jobs:
             -DENABLE_ABC=ON -DENABLE_SLANG=OFF -DENABLE_TCL=ON
           cmake --build build -j"$(nproc)"
 
-      - name: Verify all 12 Phoenix passes registered and run unit checks
+      - name: Verify all 16 Phoenix passes registered and run unit checks
         run: |
           ./build/yosys -V
-          ./build/yosys -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault"
+          ./build/yosys -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch"
           if [ -d "${{ github.workspace }}/../pdks/mock28" ]; then
             PHOENIX_PDKS_ROOT="${{ github.workspace }}/../pdks" YOSYS_BIN=./build/yosys bash tests/phoenix/run_phoenix_tests.sh
           else

@@ -13,6 +13,7 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 
@@ -664,12 +665,18 @@ void set_bit_init(RTLIL::Wire *w, int offset, RTLIL::State val) {
 	w->attributes[ID::init] = init;
 }
 
+std::string strip_yosys_id(const std::string &id) {
+	if (!id.empty() && id[0] == '\\') return id.substr(1);
+	return id;
+}
+
 struct RtEdge {
 	int u;
 	int v;
-	int w;             // register count on edge u -> v
+	int w;                  // register count on edge u -> v
 	RTLIL::IdString v_port; // input port on v (for comb gate)
-	int init_val;      // 0 or 1 for single-register edge
+	int init_val;           // 0 or 1 for single-register edge
+	RTLIL::SigBit raw_src;  // raw PI/const bit when u == HOST (for exact fanout sharing)
 };
 
 double measure_critical_period(int N, const std::vector<double> &delay, const std::vector<RtEdge> &edges, const std::vector<int> &r) {
@@ -712,17 +719,36 @@ double measure_critical_period(int N, const std::vector<double> &delay, const st
 	return max_d;
 }
 
-bool solve_leiserson_saxe_feas(int N, int host_idx, const std::vector<double> &delay,
-                               const std::vector<RtEdge> &edges, const std::vector<bool> &allow_backward,
-                               double target_T, std::vector<int> &r_out) {
-	// Compute W(u,v) = min register weight, D(u,v) = max comb delay along min-weight path
-	// Never traverse through host_idx (PO -> PI) to avoid artificial combinational cycles!
+int count_shared_ffs(const std::vector<RtEdge> &edges, const std::vector<int> &r, int N) {
+	std::vector<int> max_v_wr(N, 0);
+	std::map<RTLIL::SigBit, int> pi_max_wr;
+	for (const auto &e : edges) {
+		int wr = e.w + r[e.v] - r[e.u];
+		if (wr <= 0) continue;
+		if (e.u == 0) {
+			int &cur = pi_max_wr[e.raw_src];
+			cur = std::max(cur, wr);
+		} else {
+			max_v_wr[e.u] = std::max(max_v_wr[e.u], wr);
+		}
+	}
+	int total = 0;
+	for (int u = 1; u < N; ++u) total += max_v_wr[u];
+	for (const auto &kv : pi_max_wr) total += kv.second;
+	return total;
+}
+
+bool build_ls_constraints(int N, int host_idx, const std::vector<double> &delay,
+                          const std::vector<RtEdge> &edges, const std::vector<bool> &allow_backward,
+                          double target_T,
+                          std::vector<std::pair<int, int>> &constraints,
+                          std::vector<int> &cons_w) {
 	const int INF_W = 1000000;
 	std::vector<std::vector<std::pair<int, int>>> adj(N);
 	for (const auto &e : edges) adj[e.u].push_back({e.v, e.w});
 
-	std::vector<std::pair<int, int>> constraints; // u, v with r[u] - r[v] <= c
-	std::vector<int> cons_w;
+	constraints.clear();
+	cons_w.clear();
 
 	// Structural non-negativity: r[u] - r[v] <= w(u,v)
 	for (const auto &e : edges) {
@@ -782,6 +808,16 @@ bool solve_leiserson_saxe_feas(int N, int host_idx, const std::vector<double> &d
 			}
 		}
 	}
+	return true;
+}
+
+bool solve_leiserson_saxe_feas(int N, int host_idx, const std::vector<double> &delay,
+                               const std::vector<RtEdge> &edges, const std::vector<bool> &allow_backward,
+                               double target_T, std::vector<int> &r_out) {
+	std::vector<std::pair<int, int>> constraints;
+	std::vector<int> cons_w;
+	if (!build_ls_constraints(N, host_idx, delay, edges, allow_backward, target_T, constraints, cons_w))
+		return false;
 
 	// Solve system of difference constraints r[u] - r[v] <= c using Bellman-Ford
 	// Rewrite as edge v -> u of weight c so dist[u] <= dist[v] + c.
@@ -808,19 +844,241 @@ bool solve_leiserson_saxe_feas(int N, int host_idx, const std::vector<double> &d
 	return true;
 }
 
+// Dual min-cost flow (Successive Shortest Augmenting Path with Johnson potentials)
+// solving exact fanout-shared Leiserson-Saxe minimum-register-area retiming:
+//   min  sum_g (s_g - r_{u_g})
+//   s.t. r[u] - r[v] <= c  (non-negativity, init legality, target clock period T)
+//        r[v] - s_g  <= -w(e) for every edge e leaving source group g
+//        r[u_g] - s_g <= 0
+bool solve_leiserson_saxe_min_area(int N, int host_idx, const std::vector<double> &delay,
+                                   const std::vector<RtEdge> &edges, const std::vector<bool> &allow_backward,
+                                   double target_T, std::vector<int> &r_out) {
+	std::vector<int> r_feas;
+	if (!solve_leiserson_saxe_feas(N, host_idx, delay, edges, allow_backward, target_T, r_feas))
+		return false;
+
+	std::vector<std::pair<int, int>> constraints;
+	std::vector<int> cons_w;
+	if (!build_ls_constraints(N, host_idx, delay, edges, allow_backward, target_T, constraints, cons_w))
+		return false;
+
+	// Build fanout-sharing groups: one node s_u per comb vertex with fanout, and one s_pi per distinct PI bit
+	int total_w = 0;
+	std::vector<std::vector<int>> v_out(N);
+	std::map<RTLIL::SigBit, std::vector<int>> pi_out;
+	for (int i = 0; i < static_cast<int>(edges.size()); ++i) {
+		total_w += std::max(0, edges[i].w);
+		if (edges[i].u == host_idx) pi_out[edges[i].raw_src].push_back(i);
+		else v_out[edges[i].u].push_back(i);
+	}
+	int bound_w = std::max(16, total_w + 4);
+
+	struct FlowEdge {
+		int to;
+		int rev;
+		int cap;   // -1 means infinite (primal difference constraint edge)
+		int64_t cost;
+	};
+	int M = N;
+	std::vector<int> group_u;
+	std::vector<int> group_s;
+	for (int u = 1; u < N; ++u) {
+		if (!v_out[u].empty()) {
+			group_u.push_back(u);
+			group_s.push_back(M++);
+		}
+	}
+	std::vector<RTLIL::SigBit> pi_keys;
+	for (const auto &kv : pi_out) {
+		if (!kv.second.empty()) {
+			group_u.push_back(host_idx);
+			group_s.push_back(M++);
+			pi_keys.push_back(kv.first);
+		}
+	}
+
+	std::vector<std::vector<FlowEdge>> g(M);
+	auto add_edge = [&](int u, int v, int64_t c) {
+		FlowEdge fwd{v, static_cast<int>(g[v].size()), -1, c};
+		FlowEdge bwd{u, static_cast<int>(g[u].size()), 0, -c};
+		g[u].push_back(fwd);
+		g[v].push_back(bwd);
+	};
+
+	for (size_t i = 0; i < constraints.size(); ++i) {
+		add_edge(constraints[i].first, constraints[i].second, cons_w[i]);
+	}
+	// Finite bounds for dead/unconstrained vertices to guarantee dual feasibility
+	for (int v = 0; v < N; ++v) {
+		if (v == host_idx) continue;
+		add_edge(host_idx, v, bound_w);
+		add_edge(v, host_idx, bound_w);
+	}
+
+	// Initial feasible primal x = (r_feas, s_feas) -> Johnson potentials pot = -x
+	std::vector<int64_t> x_init(M, 0);
+	for (int i = 0; i < N; ++i) x_init[i] = r_feas[i];
+
+	size_t pi_idx = 0;
+	for (size_t gi = 0; gi < group_s.size(); ++gi) {
+		int u = group_u[gi];
+		int s = group_s[gi];
+		int64_t smax = x_init[u];
+		// r[u] - s <= 0
+		add_edge(u, s, 0);
+		if (u != host_idx) {
+			for (int ei : v_out[u]) {
+				const auto &e = edges[ei];
+				// r[v] - s <= -w(e)
+				add_edge(e.v, s, -e.w);
+				smax = std::max(smax, x_init[e.v] + e.w);
+			}
+		} else {
+			const auto &eidxs = pi_out[pi_keys[pi_idx++]];
+			for (int ei : eidxs) {
+				const auto &e = edges[ei];
+				add_edge(e.v, s, -e.w);
+				smax = std::max(smax, x_init[e.v] + e.w);
+			}
+		}
+		x_init[s] = smax;
+	}
+
+	std::vector<int64_t> pot(M, 0);
+	for (int i = 0; i < M; ++i) pot[i] = -x_init[i];
+
+	// Node balances: supply = +1 at u_g, demand = -1 at s_g
+	std::vector<int> bal(M, 0);
+	for (size_t gi = 0; gi < group_s.size(); ++gi) {
+		bal[group_u[gi]] += 1;
+		bal[group_s[gi]] -= 1;
+	}
+
+	const int64_t INF_C = (int64_t)1e15;
+	std::vector<int64_t> dist(M);
+	std::vector<int> pv_node(M), pv_edge(M);
+	const int MAX_AUG = std::max(512, M * 8);
+	int aug_steps = 0;
+	bool ok = true;
+
+	while (aug_steps++ < MAX_AUG) {
+		// Multi-source Dijkstra from all supply nodes (bal[i] > 0) to nearest sink (bal[j] < 0)
+		std::fill(dist.begin(), dist.end(), INF_C);
+		std::fill(pv_node.begin(), pv_node.end(), -1);
+		std::fill(pv_edge.begin(), pv_edge.end(), -1);
+		using PQ = std::pair<int64_t, int>;
+		std::priority_queue<PQ, std::vector<PQ>, std::greater<PQ>> pq;
+		bool any_supply = false;
+		for (int i = 0; i < M; ++i) {
+			if (bal[i] > 0) {
+				any_supply = true;
+				dist[i] = 0;
+				pq.push({0, i});
+			}
+		}
+		if (!any_supply) break;
+
+		int sink = -1;
+		int64_t sink_d = 0;
+		while (!pq.empty()) {
+			auto [d, u] = pq.top(); pq.pop();
+			if (d != dist[u]) continue;
+			if (bal[u] < 0) {
+				sink = u;
+				sink_d = d;
+				break;
+			}
+			for (int ei = 0; ei < static_cast<int>(g[u].size()); ++ei) {
+				const auto &fe = g[u][ei];
+				if (fe.cap == 0) continue;
+				int64_t rc = fe.cost + pot[u] - pot[fe.to];
+				if (rc < 0) rc = 0; // guard floating/rounding noise (exact integers stay >= 0)
+				if (d + rc < dist[fe.to]) {
+					dist[fe.to] = d + rc;
+					pv_node[fe.to] = u;
+					pv_edge[fe.to] = ei;
+					pq.push({dist[fe.to], fe.to});
+				}
+			}
+		}
+		if (sink < 0) { ok = false; break; }
+
+		for (int i = 0; i < M; ++i) {
+			pot[i] += (dist[i] < sink_d ? dist[i] : sink_d);
+		}
+
+		// Find bottleneck flow along augmenting path
+		int cur = sink;
+		int delta = -bal[sink];
+		int src = sink;
+		while (pv_node[cur] != -1) {
+			int u = pv_node[cur];
+			const auto &fe = g[u][pv_edge[cur]];
+			if (fe.cap > 0) delta = std::min(delta, fe.cap);
+			cur = u;
+			src = u;
+		}
+		delta = std::min(delta, bal[src]);
+		if (delta <= 0) { ok = false; break; }
+
+		cur = sink;
+		while (pv_node[cur] != -1) {
+			int u = pv_node[cur];
+			auto &fe = g[u][pv_edge[cur]];
+			if (fe.cap > 0) fe.cap -= delta;
+			g[cur][fe.rev].cap += delta;
+			cur = u;
+		}
+		bal[src] -= delta;
+		bal[sink] += delta;
+	}
+
+	if (!ok) {
+		r_out = r_feas;
+		return true;
+	}
+
+	std::vector<int> r_opt(N, 0);
+	int64_t shift = -pot[host_idx];
+	for (int i = 0; i < N; ++i) r_opt[i] = static_cast<int>((-pot[i]) - shift);
+
+	// Verify exact constraint satisfaction & pick strictly better fanout-shared register count
+	bool valid = true;
+	for (size_t i = 0; i < constraints.size(); ++i) {
+		if (r_opt[constraints[i].first] - r_opt[constraints[i].second] > cons_w[i]) {
+			valid = false;
+			break;
+		}
+	}
+	if (valid && measure_critical_period(N, delay, edges, r_opt) <= target_T + 1e-6) {
+		int ff_opt = count_shared_ffs(edges, r_opt, N);
+		int ff_feas = count_shared_ffs(edges, r_feas, N);
+		r_out = (ff_opt <= ff_feas) ? r_opt : r_feas;
+	} else {
+		r_out = r_feas;
+	}
+	return true;
+}
+
 struct PhoenixRetimePass : public Pass {
-	PhoenixRetimePass() : Pass("phoenix_retime", "Leiserson-Saxe Bellman-Ford retiming and glitch-free ICG extraction") {}
+	PhoenixRetimePass() : Pass("phoenix_retime", "Leiserson-Saxe Bellman-Ford / min-area retiming and glitch-free ICG extraction") {}
 
 	void help() override {
 		log("\n");
 		log("    phoenix_retime [options]\n");
 		log("\n");
-		log("Perform certified Leiserson-Saxe Bellman-Ford retiming on single-clock\n");
-		log("posedge zero/const-initialized flip-flops and optional glitch-free negative-\n");
-		log("latch + AND integrated clock-gating (ICG) extraction.\n");
+		log("Perform certified Leiserson-Saxe Bellman-Ford / dual min-cost-flow min-area\n");
+		log("retiming on single-clock posedge flip-flops (including $_DFFE_PP_ / $dffe /\n");
+		log("$sdffe enable-aware retiming via feedback-MUX unfolding/refolding) and\n");
+		log("optional glitch-free negative-latch + AND ICG extraction.\n");
 		log("\n");
 		log("    -target_period_ps <T>\n");
 		log("        Target clock period in ps (0 = binary-search minimum feasible period).\n");
+		log("    -min_area\n");
+		log("        Minimize fanout-shared register count subject to target clock period\n");
+		log("        via exact dual min-cost flow (Successive Shortest Augmenting Path).\n");
+		log("    -witness_json <file>\n");
+		log("        Emit sequential latch_shift_witness invariants for SEC.\n");
 		log("    -icg\n");
 		log("        Extract glitch-free negative-latch + AND ICG cells for feedback-mux FFs.\n");
 		log("    -icg_sim_safe\n");
@@ -831,17 +1089,27 @@ struct PhoenixRetimePass : public Pass {
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
-		log_header(design, "Executing PHOENIX_RETIME pass (Leiserson-Saxe + ICG).\n");
+		log_header(design, "Executing PHOENIX_RETIME pass (Leiserson-Saxe + min-area + enable + ICG).\n");
 
 		double target_period_ps = 0.0;
+		bool min_area = false;
 		bool do_icg = false;
 		bool icg_sim_safe = false;
 		std::string report_json;
+		std::string witness_json;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
 			if (args[argidx] == "-target_period_ps" && argidx + 1 < args.size()) {
 				target_period_ps = std::atof(args[++argidx].c_str());
+				continue;
+			}
+			if (args[argidx] == "-min_area") {
+				min_area = true;
+				continue;
+			}
+			if (args[argidx] == "-witness_json" && argidx + 1 < args.size()) {
+				witness_json = args[++argidx];
 				continue;
 			}
 			if (args[argidx] == "-icg") {
@@ -868,7 +1136,25 @@ struct PhoenixRetimePass : public Pass {
 		int ffs_moved = 0;
 		int icgs_inserted = 0;
 		bool feasible = true;
-		std::string mode_report = do_icg ? "retime+icg" : "retime";
+		std::string mode_report = do_icg ? (min_area ? "retime+min_area+icg" : "retime+icg")
+		                                 : (min_area ? "retime+min_area" : "retime");
+
+		struct WitnessEntry {
+			std::string module;
+			int vertex;
+			std::string cell;
+			int r_shift;
+			int init_val;
+		};
+		struct WitnessEdge {
+			std::string module;
+			int u;
+			int v;
+			int w_before;
+			int w_after;
+		};
+		std::vector<WitnessEntry> witness_entries;
+		std::vector<WitnessEdge> witness_edges;
 
 		for (auto *mod : design->selected_modules()) {
 			if (mod->get_blackbox_attribute()) continue;
@@ -876,7 +1162,6 @@ struct PhoenixRetimePass : public Pass {
 			// Step A: Optional ICG extraction on feedback-mux $dff / $_DFF_P_ / $dffe / $_DFFE_PP_
 			if (do_icg) {
 				SigMap sigmap(mod);
-				// Map wire bit -> driving mux cell
 				dict<RTLIL::SigBit, RTLIL::Cell*> mux_by_y;
 				std::vector<RTLIL::Cell*> cand_ffs;
 				for (auto *c : mod->cells()) {
@@ -887,7 +1172,6 @@ struct PhoenixRetimePass : public Pass {
 					}
 				}
 
-				// Group FFs sharing (clk, en_sig) so one shared glitch-free ICG gates a whole bank
 				struct IcgKey {
 					RTLIL::SigBit clk;
 					RTLIL::SigBit en;
@@ -905,7 +1189,6 @@ struct PhoenixRetimePass : public Pass {
 					if (it != gclk_cache.end()) return RTLIL::SigBit(it->second);
 					RTLIL::SigBit en_act = en_neg ? mk_not(mod, en) : en;
 					RTLIL::Wire *en_lat = mod->addWire(NEW_ID, 1);
-					// Glitch-free negative-level latch (transparent when clk == 0) + AND gate
 					RTLIL::Cell *lat = mod->addCell(NEW_ID, ID($_DLATCH_N_));
 					lat->setPort(ID::E, clk);
 					lat->setPort(ID::D, en_act);
@@ -917,8 +1200,8 @@ struct PhoenixRetimePass : public Pass {
 					andg->setPort(ID::Y, gclk);
 					if (icg_sim_safe) {
 						auto icg_attr = mod->twines().add("\\phoenix_icg_cell");
-						lat->attributes[icg_attr] = RTLIL::Const(1);
-						andg->attributes[icg_attr] = RTLIL::Const(1);
+						import_attribute(lat, icg_attr, RTLIL::Const(1));
+						import_attribute(andg, icg_attr, RTLIL::Const(1));
 					}
 					gclk_cache[k] = gclk;
 					++icgs_inserted;
@@ -950,7 +1233,6 @@ struct PhoenixRetimePass : public Pass {
 						continue;
 					}
 
-					// Feedback-mux detection on $dff / $_DFF_P_
 					bool is_gate_ff = (ff->type == ID($_DFF_P_));
 					if (!is_gate_ff && !ff->getParam(ID::CLK_POLARITY).as_bool()) continue;
 					RTLIL::SigSpec dsig = sigmap(ff->getPort(ID::D));
@@ -982,47 +1264,187 @@ struct PhoenixRetimePass : public Pass {
 				}
 			}
 
-			// Step B: Leiserson-Saxe Bellman-Ford retiming on single-clock posedge bit-level gates + FFs
-			// Skip retiming pass if -icg was run alone with no target_period_ps requested (unless requested)
+			// Step B: Leiserson-Saxe retiming (supports plain $_DFF_P_/$dff AND enable-aware $_DFFE_PP_/$dffe/$sdffe)
 			SigMap sigmap(mod);
-			// Find unique clock signal across all $_DFF_P_ / 1-bit $dff
 			std::vector<RTLIL::Cell*> orig_ffs;
 			pool<RTLIL::SigBit> clks;
+			pool<std::pair<RTLIL::SigBit, bool>> ens;
+			int plain_ff_cnt = 0;
+			int en_ff_cnt = 0;
+			int sdffe_cnt = 0;
 			bool has_unsupported_seq = false;
+
 			for (auto *c : mod->cells()) {
 				if (c->type == ID($_DFF_P_)) {
 					orig_ffs.push_back(c);
 					clks.insert(sigmap(c->getPort(ID::C))[0]);
+					++plain_ff_cnt;
 				} else if (c->type == ID($dff) && c->getParam(ID::CLK_POLARITY).as_bool()) {
 					orig_ffs.push_back(c);
 					clks.insert(sigmap(c->getPort(ID::CLK))[0]);
+					++plain_ff_cnt;
+				} else if (c->type == ID($_DFFE_PP_)) {
+					orig_ffs.push_back(c);
+					clks.insert(sigmap(c->getPort(ID::C))[0]);
+					ens.insert({sigmap(c->getPort(ID::E))[0], true});
+					++en_ff_cnt;
+				} else if (c->type == ID($dffe) && c->getParam(ID::CLK_POLARITY).as_bool()) {
+					orig_ffs.push_back(c);
+					clks.insert(sigmap(c->getPort(ID::CLK))[0]);
+					ens.insert({sigmap(c->getPort(ID::EN))[0], c->getParam(ID::EN_POLARITY).as_bool()});
+					++en_ff_cnt;
+				} else if (c->type == ID($sdffe) && c->getParam(ID::CLK_POLARITY).as_bool()) {
+					orig_ffs.push_back(c);
+					clks.insert(sigmap(c->getPort(ID::CLK))[0]);
+					ens.insert({sigmap(c->getPort(ID::EN))[0], c->getParam(ID::EN_POLARITY).as_bool()});
+					++sdffe_cnt;
 				} else if (is_ff_cell(c)) {
 					has_unsupported_seq = true;
 				}
 			}
+
 			if (orig_ffs.empty() || clks.size() != 1 || has_unsupported_seq) {
 				ffs_before += static_cast<int>(orig_ffs.size());
 				ffs_after += static_cast<int>(orig_ffs.size());
-				if (do_icg && target_period_ps <= 0.0) continue;
 				continue;
 			}
 			RTLIL::SigBit main_clk = *clks.begin();
+
+			// Uniform global enable domain: all FFs share exactly one (clk, en, en_pol) with no $sdffe
+			bool uniform_enable = (plain_ff_cnt == 0 && sdffe_cnt == 0 && en_ff_cnt > 0 && ens.size() == 1);
+			RTLIL::SigBit shared_en = RTLIL::S1;
+			bool shared_en_pol = true;
+			bool unfolded_mixed_en = false;
+
+			if (uniform_enable) {
+				shared_en = ens.begin()->first;
+				shared_en_pol = ens.begin()->second;
+			} else if (en_ff_cnt > 0 || sdffe_cnt > 0) {
+				// Explicit feedback-MUX unfolding for mixed-enable / $sdffe modules
+				std::vector<RTLIL::Cell*> to_unfold;
+				for (auto *c : orig_ffs) {
+					if (c->type == ID($_DFFE_PP_) || c->type == ID($dffe) || c->type == ID($sdffe))
+						to_unfold.push_back(c);
+				}
+				orig_ffs.clear();
+				for (auto *c : mod->cells()) {
+					if (c->type == ID($_DFF_P_) || c->type == ID($dff)) orig_ffs.push_back(c);
+				}
+				for (auto *ff : to_unfold) {
+					bool is_gate = (ff->type == ID($_DFFE_PP_));
+					bool is_sdffe = (ff->type == ID($sdffe));
+					RTLIL::SigSpec ds = sigmap(ff->getPort(ID::D));
+					RTLIL::SigSpec qs = sigmap(ff->getPort(ID::Q));
+					RTLIL::SigBit clk_b = sigmap(ff->getPort(is_gate ? ID::C : ID::CLK))[0];
+					RTLIL::SigBit en_b = sigmap(ff->getPort(is_gate ? ID::E : ID::EN))[0];
+					bool en_pol = is_gate ? true : ff->getParam(ID::EN_POLARITY).as_bool();
+					RTLIL::SigBit en_act = en_pol ? en_b : mk_not(mod, en_b);
+					RTLIL::SigBit srst_act = RTLIL::S0;
+					RTLIL::Const srst_val;
+					if (is_sdffe) {
+						RTLIL::SigBit sr_b = sigmap(ff->getPort(ID::SRST))[0];
+						bool sr_pol = ff->getParam(ID::SRST_POLARITY).as_bool();
+						srst_act = sr_pol ? sr_b : mk_not(mod, sr_b);
+						srst_val = ff->getParam(ID::SRST_VALUE);
+					}
+					for (int i = 0; i < GetSize(qs); ++i) {
+						RTLIL::Wire *fb_y = mod->addWire(NEW_ID, 1);
+						RTLIL::Cell *fb_mx = mod->addCell(NEW_ID, ID($_MUX_));
+						fb_mx->setPort(ID::A, qs[i]);
+						fb_mx->setPort(ID::B, ds[i]);
+						fb_mx->setPort(ID::S, en_act);
+						fb_mx->setPort(ID::Y, fb_y);
+						RTLIL::SigBit next_d = RTLIL::SigBit(fb_y);
+						if (is_sdffe) {
+							RTLIL::State sv = (i < GetSize(srst_val)) ? srst_val[i] : RTLIL::State::S0;
+							RTLIL::Wire *sr_y = mod->addWire(NEW_ID, 1);
+							RTLIL::Cell *sr_mx = mod->addCell(NEW_ID, ID($_MUX_));
+							sr_mx->setPort(ID::A, next_d);
+							sr_mx->setPort(ID::B, sv == RTLIL::State::S1 ? RTLIL::S1 : RTLIL::S0);
+							sr_mx->setPort(ID::S, srst_act);
+							sr_mx->setPort(ID::Y, sr_y);
+							next_d = RTLIL::SigBit(sr_y);
+						}
+						RTLIL::Cell *nf = mod->addCell(NEW_ID, ID($_DFF_P_));
+						nf->setPort(ID::C, clk_b);
+						nf->setPort(ID::D, next_d);
+						nf->setPort(ID::Q, qs[i]);
+						orig_ffs.push_back(nf);
+					}
+					mod->remove(ff);
+				}
+				unfolded_mixed_en = true;
+				sigmap.set(mod);
+			}
+
+			// Helper: refold any $_DFF_P_ driven by an explicit self-feedback $_MUX_ back into $_DFFE_PP_
+			auto refold_en_ffs = [&]() {
+				if (!unfolded_mixed_en) return;
+				SigMap sm(mod);
+				dict<RTLIL::SigBit, RTLIL::Cell*> mux_drv;
+				dict<RTLIL::SigBit, int> bit_uses;
+				std::vector<RTLIL::Cell*> dffs;
+				for (auto *c : mod->cells()) {
+					if (c->type == ID($_MUX_)) {
+						mux_drv[sm(c->getPort(ID::Y))[0]] = c;
+					} else if (c->type == ID($_DFF_P_)) {
+						dffs.push_back(c);
+					}
+					for (const auto &conn : c->connections()) {
+						if (c->input(conn.first)) {
+							for (auto b : sm(conn.second)) bit_uses[b]++;
+						}
+					}
+				}
+				pool<RTLIL::Cell*> rm_cells;
+				for (auto *ff : dffs) {
+					RTLIL::SigBit db = sm(ff->getPort(ID::D))[0];
+					RTLIL::SigBit qb = sm(ff->getPort(ID::Q))[0];
+					auto it = mux_drv.find(db);
+					if (it == mux_drv.end() || rm_cells.count(it->second)) continue;
+					RTLIL::Cell *mx = it->second;
+					if (bit_uses.at(db, 0) != 1) continue;
+					RTLIL::SigBit ma = sm(mx->getPort(ID::A))[0];
+					RTLIL::SigBit mb = sm(mx->getPort(ID::B))[0];
+					RTLIL::SigBit ms = sm(mx->getPort(ID::S))[0];
+					RTLIL::SigBit new_d;
+					RTLIL::SigBit en_sig = ms;
+					if (ma == qb) {
+						new_d = mb;
+					} else if (mb == qb) {
+						new_d = ma;
+						en_sig = mk_not(mod, ms);
+					} else {
+						continue;
+					}
+					RTLIL::Cell *nf = mod->addCell(NEW_ID, ID($_DFFE_PP_));
+					nf->setPort(ID::C, ff->getPort(ID::C));
+					nf->setPort(ID::E, en_sig);
+					nf->setPort(ID::D, new_d);
+					nf->setPort(ID::Q, ff->getPort(ID::Q));
+					rm_cells.insert(ff);
+					rm_cells.insert(mx);
+				}
+				for (auto *rc : rm_cells) mod->remove(rc);
+			};
 
 			// Only retime when combinational cells are gate-level ($_AND_, $_OR_, etc.)
 			std::vector<RTLIL::Cell*> comb_cells;
 			bool has_non_gate_comb = false;
 			for (auto *c : mod->cells()) {
-				if (c->type == ID($_DFF_P_) || c->type == ID($dff)) continue;
+				if (c->type == ID($_DFF_P_) || c->type == ID($dff) ||
+				    c->type == ID($_DFFE_PP_) || c->type == ID($dffe)) continue;
 				if (is_retimable_comb_gate(c)) comb_cells.push_back(c);
 				else has_non_gate_comb = true;
 			}
 			if (comb_cells.empty() || has_non_gate_comb) {
 				ffs_before += static_cast<int>(orig_ffs.size());
 				ffs_after += static_cast<int>(orig_ffs.size());
+				refold_en_ffs();
 				continue;
 			}
 
-			// Split multi-bit $dff into 1-bit entries conceptually
+			// Split multi-bit $dff/$dffe into 1-bit entries conceptually
 			struct FfEntry {
 				RTLIL::SigBit d;
 				RTLIL::SigBit q;
@@ -1053,8 +1475,7 @@ struct PhoenixRetimePass : public Pass {
 				comb_driver_v[sigmap(comb_cells[i]->getPort(ID::Y))[0]] = v;
 			}
 
-			// Trace any SigBit back to its driving vertex (0 for PI/const) and register weight/init
-			auto trace_bit = [&](RTLIL::SigBit b) -> std::tuple<int, int, int> {
+			auto trace_bit = [&](RTLIL::SigBit b) -> std::tuple<int, int, int, RTLIL::SigBit> {
 				b = sigmap(b);
 				int w = 0;
 				int last_init = 0;
@@ -1068,9 +1489,9 @@ struct PhoenixRetimePass : public Pass {
 					b = sigmap(fe.d);
 				}
 				if (comb_driver_v.count(b)) {
-					return {comb_driver_v.at(b), w, last_init};
+					return {comb_driver_v.at(b), w, last_init, b};
 				}
-				return {HOST, w, last_init};
+				return {HOST, w, last_init, b};
 			};
 
 			// Construct graph edges
@@ -1079,20 +1500,19 @@ struct PhoenixRetimePass : public Pass {
 				int v = static_cast<int>(i + 1);
 				for (auto pin : comb_gate_inputs(comb_cells[i])) {
 					RTLIL::SigBit in_b = sigmap(comb_cells[i]->getPort(pin))[0];
-					auto [u, w, init_v] = trace_bit(in_b);
-					edges.push_back({u, v, w, pin, init_v});
+					auto [u, w, init_v, raw_b] = trace_bit(in_b);
+					edges.push_back({u, v, w, pin, init_v, raw_b});
 				}
 			}
-			// Primary output edges -> HOST
 			std::vector<std::pair<RTLIL::SigBit, RTLIL::SigBit>> po_bits;
 			for (auto *w : mod->wires()) {
 				if (w->port_output) {
 					RTLIL::SigSpec ws(w);
 					for (int i = 0; i < GetSize(ws); ++i) {
 						if (sigmap(ws[i]) == main_clk) continue;
-						auto [u, wt, init_v] = trace_bit(ws[i]);
+						auto [u, wt, init_v, raw_b] = trace_bit(ws[i]);
 						if (u != HOST || wt > 0) {
-							edges.push_back({u, HOST, wt, RTLIL::IdString(), init_v});
+							edges.push_back({u, HOST, wt, RTLIL::IdString(), init_v, raw_b});
 							po_bits.push_back({ws[i], sigmap(ws[i])});
 						}
 					}
@@ -1103,9 +1523,6 @@ struct PhoenixRetimePass : public Pass {
 			double p_before = measure_critical_period(N, delay, edges, r_zero);
 			period_before = std::max(period_before, p_before);
 
-			// Exact initializability: allow backward pullback on gate v only if all-zeros -> 0
-			// (for general initial states, restricting allow_backward to false guarantees exact
-			// forward-retiming initial values from t=0 for EVERY Boolean gate!)
 			std::vector<bool> allow_backward(N, false);
 			for (size_t i = 0; i < comb_cells.size(); ++i) {
 				int v = static_cast<int>(i + 1);
@@ -1114,7 +1531,6 @@ struct PhoenixRetimePass : public Pass {
 					allow_backward[v] = true;
 				}
 			}
-			// Also forbid backward pullback through POs feeding constant-1 registers (keep pure exact)
 			bool all_zero_init = true;
 			for (const auto &fe : ff_bits) {
 				if (fe.init == RTLIL::State::S1) { all_zero_init = false; break; }
@@ -1123,9 +1539,14 @@ struct PhoenixRetimePass : public Pass {
 
 			std::vector<int> r_best = r_zero;
 			double p_best = p_before;
+			double solve_T = target_period_ps;
+
 			if (target_period_ps > 0.0) {
 				std::vector<int> r_try;
-				if (solve_leiserson_saxe_feas(N, HOST, delay, edges, allow_backward, target_period_ps, r_try)) {
+				bool ok = min_area
+				    ? solve_leiserson_saxe_min_area(N, HOST, delay, edges, allow_backward, target_period_ps, r_try)
+				    : solve_leiserson_saxe_feas(N, HOST, delay, edges, allow_backward, target_period_ps, r_try);
+				if (ok) {
 					double pt = measure_critical_period(N, delay, edges, r_try);
 					if (pt <= target_period_ps + 1e-6) {
 						r_best = r_try;
@@ -1137,7 +1558,7 @@ struct PhoenixRetimePass : public Pass {
 					feasible = false;
 				}
 			} else {
-				// Binary search minimum feasible period among candidate path delays
+				// Binary search minimum feasible period
 				double lo = 1.0, hi = p_before;
 				for (int it = 0; it < 18 && hi - lo > 0.5; ++it) {
 					double mid = 0.5 * (lo + hi);
@@ -1153,42 +1574,61 @@ struct PhoenixRetimePass : public Pass {
 						lo = mid;
 					}
 				}
+				solve_T = p_best;
+				if (min_area && solve_T > 0.0 && solve_T < 1e17) {
+					std::vector<int> r_ma;
+					if (solve_leiserson_saxe_min_area(N, HOST, delay, edges, allow_backward, solve_T, r_ma)) {
+						double pt = measure_critical_period(N, delay, edges, r_ma);
+						if (pt <= solve_T + 1e-6) {
+							r_best = r_ma;
+							p_best = pt;
+						}
+					}
+				}
 			}
 
 			period_after = std::max(period_after, p_best);
 
-			// Only rewrite if retiming actually moved a register and improved period (or met target)
+			// Emit witness entries even if no shift occurred
+			for (size_t i = 0; i < comb_cells.size(); ++i) {
+				int v = static_cast<int>(i + 1);
+				if (r_best[v] != 0) {
+					witness_entries.push_back({strip_yosys_id(mod->name.str()), v, strip_yosys_id(comb_cells[i]->name.str()), r_best[v], 0});
+				}
+			}
+			for (const auto &e : edges) {
+				int wr = e.w + r_best[e.v] - r_best[e.u];
+				if (wr != e.w) {
+					witness_edges.push_back({strip_yosys_id(mod->name.str()), e.u, e.v, e.w, wr});
+				}
+			}
+
 			bool any_nonzero = false;
 			for (int v = 1; v < N; ++v) if (r_best[v] != 0) any_nonzero = true;
 			if (!any_nonzero) {
 				ffs_after += static_cast<int>(ff_bits.size());
+				refold_en_ffs();
 				continue;
 			}
 
-			// Compute exact register initial values for forward-pushed registers (r[v] < 0)
-			// using iterative forward evaluation on zero-init base state.
-			std::vector<RTLIL::State> node_init(N, RTLIL::State::S0);
-			// For any vertex v with r[v] < 0, its new output register captures eval(v, inputs)
-			// assuming inputs start at 0 (all_zero_init case) — wait: if !all_zero_init, skip rewrite
-			// unless we compute exact chain propagation.
 			bool safe_rewrite = true;
 			if (!all_zero_init) {
 				for (const auto &e : edges) {
 					int wr = e.w + r_best[e.v] - r_best[e.u];
 					if (wr > 1) { safe_rewrite = false; break; }
 				}
-			}
-			// Guard against rewiring multi-register chains into a single wire cycle
-			for (const auto &e : edges) {
-				if (e.u == HOST && e.w > 1) safe_rewrite = false;
+				for (const auto &e : edges) {
+					if (e.u == HOST && e.w > 1) safe_rewrite = false;
+				}
 			}
 			if (!safe_rewrite) {
 				ffs_after += static_cast<int>(ff_bits.size());
+				refold_en_ffs();
 				continue;
 			}
 
 			// Compute initial value at each gate output assuming previous FF outputs start at 0
-			// (topologically over original edges with w == 0)
+			std::vector<RTLIL::State> node_init(N, RTLIL::State::S0);
 			std::vector<std::vector<int>> z_adj(N);
 			std::vector<int> z_indeg(N, 0);
 			for (const auto &e : edges) {
@@ -1206,7 +1646,7 @@ struct PhoenixRetimePass : public Pass {
 					std::vector<RTLIL::State> ivs;
 					for (auto pin : comb_gate_inputs(cc)) {
 						RTLIL::SigBit in_b = sigmap(cc->getPort(pin))[0];
-						auto [src, w, iv] = trace_bit(in_b);
+						auto [src, w, iv, rb] = trace_bit(in_b);
 						ivs.push_back(w > 0 ? (iv ? RTLIL::State::S1 : RTLIL::State::S0) : node_init[src]);
 					}
 					node_init[u] = eval_comb_gate_init(cc, ivs);
@@ -1214,7 +1654,13 @@ struct PhoenixRetimePass : public Pass {
 				for (int v : z_adj[u]) if (--z_indeg[v] == 0) zq.push(v);
 			}
 
-			// Remove old FFs and create fresh wire outputs for every combinational gate (avoids PO aliasing)
+			// Update witness init_val now that node_init is computed
+			for (auto &we : witness_entries) {
+				if (we.module == strip_yosys_id(mod->name.str()) && we.vertex >= 1 && we.vertex < N) {
+					we.init_val = (node_init[we.vertex] == RTLIL::State::S1) ? 1 : 0;
+				}
+			}
+
 			std::vector<RTLIL::Wire*> new_comb_y(N, nullptr);
 			for (size_t i = 0; i < comb_cells.size(); ++i) {
 				int v = static_cast<int>(i + 1);
@@ -1224,7 +1670,10 @@ struct PhoenixRetimePass : public Pass {
 
 			auto resolve_raw_bit = [&](RTLIL::SigBit b) -> RTLIL::SigBit {
 				b = sigmap(b);
+				pool<RTLIL::SigBit> visited;
 				while (ff_by_q.count(b)) {
+					if (visited.count(b)) break;
+					visited.insert(b);
 					b = sigmap(ff_by_q.at(b).d);
 				}
 				if (comb_driver_v.count(b)) {
@@ -1233,14 +1682,13 @@ struct PhoenixRetimePass : public Pass {
 				return b;
 			};
 
-			// Wait: save original port-bit mapping BEFORE removing FFs
 			struct CombInRec { int v; RTLIL::IdString pin; int u; int wr; RTLIL::SigBit raw; RTLIL::State init_s; };
 			std::vector<CombInRec> comb_in_recs;
 			for (size_t i = 0; i < comb_cells.size(); ++i) {
 				int v = static_cast<int>(i + 1);
 				for (auto pin : comb_gate_inputs(comb_cells[i])) {
 					RTLIL::SigBit orig_b = sigmap(comb_cells[i]->getPort(pin))[0];
-					auto [u, w, init_v] = trace_bit(orig_b);
+					auto [u, w, init_v, rb] = trace_bit(orig_b);
 					int wr = w + r_best[v] - r_best[u];
 					RTLIL::SigBit raw = resolve_raw_bit(orig_b);
 					RTLIL::State init_s = (r_best[u] < 0 && u >= 1) ? node_init[u] : RTLIL::State::S0;
@@ -1251,17 +1699,20 @@ struct PhoenixRetimePass : public Pass {
 			struct PoRec { RTLIL::SigBit po_sig; int u; int wr; RTLIL::SigBit raw; RTLIL::State init_s; };
 			std::vector<PoRec> po_recs;
 			for (const auto &pb : po_bits) {
-				auto [u, w, init_v] = trace_bit(pb.second);
+				auto [u, w, init_v, rb] = trace_bit(pb.second);
 				int wr = w + r_best[HOST] - r_best[u];
 				RTLIL::SigBit raw = resolve_raw_bit(pb.second);
 				RTLIL::State init_s = (r_best[u] < 0 && u >= 1) ? node_init[u] : RTLIL::State::S0;
 				po_recs.push_back({pb.first, u, wr, raw, init_s});
 			}
 
-			// Remove old FFs
 			for (auto *ff : orig_ffs) mod->remove(ff);
 
-			// Share FF chains by (raw_bit, wr) so fanout branches reuse the same retimed register
+			RTLIL::SigBit en_pos = shared_en;
+			if (uniform_enable && !shared_en_pol) {
+				en_pos = mk_not(mod, shared_en);
+			}
+
 			dict<std::pair<RTLIL::SigBit, int>, RTLIL::SigBit> chain_cache;
 			int new_ff_count = 0;
 			auto get_delayed = [&](RTLIL::SigBit raw, int wr, RTLIL::State init_s) -> RTLIL::SigBit {
@@ -1273,10 +1724,18 @@ struct PhoenixRetimePass : public Pass {
 					} else {
 						RTLIL::Wire *qw = mod->addWire(NEW_ID, 1);
 						set_bit_init(qw, 0, init_s);
-						RTLIL::Cell *nf = mod->addCell(NEW_ID, ID($_DFF_P_));
-						nf->setPort(ID::C, main_clk);
-						nf->setPort(ID::D, cur);
-						nf->setPort(ID::Q, qw);
+						if (uniform_enable) {
+							RTLIL::Cell *nf = mod->addCell(NEW_ID, ID($_DFFE_PP_));
+							nf->setPort(ID::C, main_clk);
+							nf->setPort(ID::E, en_pos);
+							nf->setPort(ID::D, cur);
+							nf->setPort(ID::Q, qw);
+						} else {
+							RTLIL::Cell *nf = mod->addCell(NEW_ID, ID($_DFF_P_));
+							nf->setPort(ID::C, main_clk);
+							nf->setPort(ID::D, cur);
+							nf->setPort(ID::Q, qw);
+						}
 						cur = RTLIL::SigBit(qw);
 						chain_cache[key] = cur;
 						++new_ff_count;
@@ -1294,7 +1753,8 @@ struct PhoenixRetimePass : public Pass {
 				mod->connect(rec.po_sig, src);
 			}
 
-			// Count moved nodes
+			refold_en_ffs();
+
 			for (int v = 1; v < N; ++v) if (r_best[v] != 0) ++ffs_moved;
 			ffs_after += new_ff_count;
 
@@ -1306,11 +1766,49 @@ struct PhoenixRetimePass : public Pass {
 		    mode_report.c_str(), period_before, period_after, ffs_before, ffs_after, ffs_moved, icgs_inserted,
 		    feasible ? "true" : "false");
 
+		if (!witness_json.empty()) {
+			std::ostringstream oss;
+			oss << "{\n"
+			    << "  \"schema\": \"phoenix.yosys.retime_witness.v1\",\n"
+			    << "  \"min_area\": " << (min_area ? "true" : "false") << ",\n"
+			    << "  \"feasible\": " << (feasible ? "true" : "false") << ",\n"
+			    << "  \"period_before_ps\": " << period_before << ",\n"
+			    << "  \"period_after_ps\": " << period_after << ",\n"
+			    << "  \"ffs_before\": " << ffs_before << ",\n"
+			    << "  \"ffs_after\": " << ffs_after << ",\n"
+			    << "  \"latch_shift_witness\": [";
+			for (size_t i = 0; i < witness_entries.size(); ++i) {
+				const auto &we = witness_entries[i];
+				if (i) oss << ",";
+				oss << "\n    {\"module\": \"" << json_escape(we.module)
+				    << "\", \"vertex\": " << we.vertex
+				    << ", \"cell\": \"" << json_escape(we.cell)
+				    << "\", \"r_shift\": " << we.r_shift
+				    << ", \"init_val\": " << we.init_val << "}";
+			}
+			if (!witness_entries.empty()) oss << "\n  ";
+			oss << "],\n  \"edge_weights\": [";
+			for (size_t i = 0; i < witness_edges.size(); ++i) {
+				const auto &ed = witness_edges[i];
+				if (i) oss << ",";
+				oss << "\n    {\"module\": \"" << json_escape(ed.module)
+				    << "\", \"u\": " << ed.u << ", \"v\": " << ed.v
+				    << ", \"w_before\": " << ed.w_before
+				    << ", \"w_after\": " << ed.w_after << "}";
+			}
+			if (!witness_edges.empty()) oss << "\n  ";
+			oss << "]\n}\n";
+			std::ofstream ofs(witness_json, std::ios::binary | std::ios::trunc);
+			if (!ofs) log_error("phoenix_retime: cannot write witness '%s'.\n", witness_json.c_str());
+			ofs << oss.str();
+		}
+
 		if (!report_json.empty()) {
 			std::ostringstream oss;
 			oss << "{\n"
 			    << "  \"schema\": \"phoenix.yosys.retime.v1\",\n"
 			    << "  \"mode\": \"" << mode_report << "\",\n"
+			    << "  \"min_area\": " << (min_area ? "true" : "false") << ",\n"
 			    << "  \"feasible\": " << (feasible ? "true" : "false") << ",\n"
 			    << "  \"period_before_ps\": " << period_before << ",\n"
 			    << "  \"period_after_ps\": " << period_after << ",\n"

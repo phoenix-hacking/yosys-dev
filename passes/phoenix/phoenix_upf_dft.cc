@@ -10,6 +10,7 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 
@@ -442,7 +443,7 @@ struct PhoenixUpfPass : public Pass {
 			RTLIL::Cell *ab = top->addCell(top->twines().add(stringf("\\phx_aobuf_%d", pmk_id++)), top->twines().add("\\" + pmk.aobuf));
 			ab->setPort(ID::A, raw);
 			ab->setPort(ID::Y, bw);
-			ab->attributes[top->twines().add("\\phoenix_upf_role")] = RTLIL::Const("always_on_buffer");
+			import_attribute(ab, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("always_on_buffer"));
 			++aobuf_inserted;
 			RTLIL::SigBit out_b(bw, 0);
 			buffered_ctrl[sig_name] = out_b;
@@ -460,8 +461,8 @@ struct PhoenixUpfPass : public Pass {
 				ic->setPort(ID::A, cur);
 				ic->setPort(top->twines().add("\\ISO"), iso_ctrl);
 				ic->setPort(ID::Y, iw);
-				ic->attributes[top->twines().add("\\phoenix_upf_role")] = RTLIL::Const("isolation");
-				ic->attributes[top->twines().add("\\phoenix_upf_domain")] = RTLIL::Const(cr.src_pd);
+				import_attribute(ic, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("isolation"));
+				import_attribute(ic, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(cr.src_pd));
 				cur = RTLIL::SigBit(iw, 0);
 				++iso_inserted;
 				inserted_cell_types.push_back(iso_type);
@@ -472,8 +473,8 @@ struct PhoenixUpfPass : public Pass {
 				RTLIL::Cell *lc = top->addCell(top->twines().add(stringf("\\phx_ls_%d", pmk_id++)), top->twines().add("\\" + ls_type));
 				lc->setPort(ID::A, cur);
 				lc->setPort(ID::Y, lw);
-				lc->attributes[top->twines().add("\\phoenix_upf_role")] = RTLIL::Const(cr.need_lvlhl ? "level_shifter_hl" : "level_shifter_lh");
-				lc->attributes[top->twines().add("\\phoenix_upf_domain")] = RTLIL::Const(cr.dsts.front().second);
+				import_attribute(lc, top->twines().add("\\phoenix_upf_role"), RTLIL::Const(cr.need_lvlhl ? "level_shifter_hl" : "level_shifter_lh"));
+				import_attribute(lc, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(cr.dsts.front().second));
 				cur = RTLIL::SigBit(lw, 0);
 				++ls_inserted;
 				inserted_cell_types.push_back(ls_type);
@@ -520,8 +521,8 @@ struct PhoenixUpfPass : public Pass {
 			rc->setPort(top->twines().add("\\SAVE"), save_b);
 			rc->setPort(top->twines().add("\\RESTORE"), rest_b);
 			rc->setPort(ID::Q, q_b);
-			rc->attributes[top->twines().add("\\phoenix_upf_role")] = RTLIL::Const("retention");
-			rc->attributes[top->twines().add("\\phoenix_upf_domain")] = RTLIL::Const(pd);
+			import_attribute(rc, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("retention"));
+			import_attribute(rc, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(pd));
 			top->remove(ff);
 			++ret_inserted;
 			inserted_cell_types.push_back(pmk.srdff);

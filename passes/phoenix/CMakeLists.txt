@@ -6,6 +6,9 @@ yosys_pass(phoenix_asic
 	phoenix_datapath_retime.cc
 	phoenix_upf_dft.cc
 	phoenix_cas_oracle.cc
+	phoenix_mig_xag.cc
+	phoenix_ispatial_mbff.cc
+	phoenix_eco_patch.cc
 	REQUIRES
 		libparse
 		libcache

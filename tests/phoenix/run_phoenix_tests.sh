@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version and Phoenix pass registration..."
+echo "[T0] Verifying yosys-dev version and Phoenix pass registration (16 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault" >/dev/null
+"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -623,4 +623,453 @@ EOF
 "$YOSYS_BIN" -q -p "read_verilog -sv $TMP_DIR/t9_sv.sv; hierarchy -check -top top_t9_sv; proc; opt_clean;"
 echo "  T9c SYSTEMVERILOG PASS: packed struct + enum + package + generate parsed cleanly"
 
-echo "ALL 10/10 PHOENIX YOSYS-DEV TESTS (T0-T9) PASSED"
+echo "[T10] phoenix_mig_xag (depth & XOR reduction + formal equivalence)..."
+cat > "$TMP_DIR/t10.v" <<'EOF'
+module top_t10(input a, b, c, d, e, f, output y0, y1, y2, y3);
+  // Deep skewed XOR chain + redundant cancellations + ~a^~b + x^(x&y)
+  wire x1 = a ^ b;
+  wire x2 = x1 ^ c;
+  wire x3 = x2 ^ d;
+  wire x4 = x3 ^ e;
+  assign y0 = x4 ^ f;
+  assign y1 = (a ^ (a & b)) ^ (b ^ b);
+  assign y2 = (~a ^ ~b) ^ (a ^ (a ^ c));
+  assign y3 = ((a & b) ^ (a & c)) | ((d & e) & (d & f));
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t10.v;
+  hierarchy -check -top top_t10; proc; techmap;
+  rename top_t10 gold;
+  copy gold gate;
+  select gate;
+  phoenix_mig_xag -mode depth -report_json $TMP_DIR/t10_mig.json;
+  select -clear;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t10_mig.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "phoenix.yosys.mig_xag.v1", d
+assert d["equiv_ready"] is True, d
+assert d["depth_after"] < d["depth_before"], d
+assert d["xor_count_after"] < d["xor_count_before"], d
+print("  T10 PASS:", {"depth": f"{d['depth_before']}->{d['depth_after']}", "mig": f"{d['mig_nodes_before']}->{d['mig_nodes_after']}", "xor": f"{d['xor_count_before']}->{d['xor_count_after']}", "npn": d["npn_cuts_resynthesized"], "axioms": d["mig_axioms_applied"]})
+PY
+
+echo "[T11] phoenix_ispatial (CG placement, Abacus, Steiner/RUDY, buffering, WNS drop + equiv)..."
+cat > "$TMP_DIR/t11.v" <<'EOF'
+module top_t11(input a, b, input [11:0] d, output [11:0] y);
+  wire hf = a ^ b;
+  assign y[0]  = hf & d[0];
+  assign y[1]  = hf | d[1];
+  assign y[2]  = hf ^ d[2];
+  assign y[3]  = ~(hf & d[3]);
+  assign y[4]  = hf & (d[4] ^ d[0]);
+  assign y[5]  = hf | (d[5] & d[1]);
+  assign y[6]  = hf ^ (d[6] | d[2]);
+  assign y[7]  = ~(hf | d[7]);
+  assign y[8]  = hf & (d[8] | d[4]);
+  assign y[9]  = hf | (d[9] ^ d[5]);
+  assign y[10] = hf ^ (d[10] & d[6]);
+  assign y[11] = ~(hf ^ d[11]);
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t11.v;
+  hierarchy -check -top top_t11; proc; techmap; opt -fast;
+  abc -liberty $TMP_DIR/mock28_rvt.lib;
+  write_verilog -noattr $TMP_DIR/t11_pre.v;
+  select top_t11;
+  phoenix_ispatial -liberty $TMP_DIR/mock28_rvt.lib -die_um 40,40 -max_fanout 4 -report_json $TMP_DIR/t11_sp.json;
+  select -clear;
+  write_verilog -noattr $TMP_DIR/t11_post.v;
+"
+python3 "$TMP_DIR/lib2simv.py" "$TMP_DIR/mock28_rvt.lib" "$TMP_DIR/t11_post.v" "$TMP_DIR/t11_sim.v"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t11.v;
+  hierarchy -check -top top_t11; proc; flatten; opt_clean;
+  design -stash gold_d;
+  read_verilog $TMP_DIR/t11_sim.v $TMP_DIR/t11_post.v;
+  hierarchy -check -top top_t11; proc; flatten; opt_clean;
+  rename top_t11 gate;
+  design -copy-from gold_d -as gold top_t11;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t11_sp.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == "phoenix.yosys.ispatial.v1", d
+assert d["buffers_inserted"] >= 1, d
+assert d["steiner_wl_um"] >= d["hpwl_um"], d
+assert d["wns_wire_after_ps"] > d["wns_wire_before_ps"], d
+print("  T11 PASS:", {"cells": d["cells"], "hpwl": round(d["hpwl_um"], 2), "steiner": round(d["steiner_wl_um"], 2), "rudy": round(d["rudy_peak"], 4), "bufs": d["buffers_inserted"], "wns_ps": f"{d['wns_wire_before_ps']:.2f}->{d['wns_wire_after_ps']:.2f}"})
+PY
+
+echo "[T12] phoenix_mbff (MBFF2/4 banking on mock28, mock7, mock3 + sim_wrappers equiv + -debank_critical)..."
+cat > "$TMP_DIR/t12.v" <<'EOF'
+module top_t12(input clk, rst_n, input [9:0] d_rst, input [3:0] d_norst, output reg [9:0] q_rst, output reg [3:0] q_norst);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) q_rst <= 10'd0;
+    else q_rst <= d_rst ^ {q_rst[8:0], q_rst[9]};
+  end
+  always @(posedge clk) begin
+    q_norst <= d_norst + 4'd1;
+  end
+endmodule
+EOF
+for node in mock28 mock7 mock3; do
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TMP_DIR/${node}_rvt.lib;
+    read_verilog $TMP_DIR/t12.v;
+    hierarchy -check -top top_t12; proc; techmap; opt -fast;
+    dfflibmap -liberty $TMP_DIR/${node}_rvt.lib;
+    abc -liberty $TMP_DIR/${node}_rvt.lib;
+    phoenix_ispatial -liberty $TMP_DIR/${node}_rvt.lib -die_um 30,30 -max_fanout 8;
+    phoenix_mbff -liberty $TMP_DIR/${node}_rvt.lib -max_dist_um 50.0 -sim_wrappers $TMP_DIR/t12_${node}_ffwrap.v -report_json $TMP_DIR/t12_${node}.json;
+    write_verilog -noattr $TMP_DIR/t12_${node}_mbff.v;
+    phoenix_mbff -liberty $TMP_DIR/${node}_rvt.lib -debank_critical -slack_guard_ps 10000 -sim_wrappers $TMP_DIR/t12_${node}_dbwrap.v -report_json $TMP_DIR/t12_${node}_debank.json;
+    write_verilog -noattr $TMP_DIR/t12_${node}_debank.v;
+  "
+  # Build sim lib for non-FF cells only + use phoenix_mbff's -sim_wrappers for all FF/MBFF cells
+  python3 - "$TMP_DIR/${node}_rvt.lib" "$TMP_DIR/t12_${node}_mbff.v" "$TMP_DIR/t12_${node}_ffwrap.v" "$TMP_DIR/t12_${node}_comb.v" <<'PY'
+import pathlib, re, sys
+lib_path, net_path, ffwrap_path, out_v = sys.argv[1:5]
+ff_mods = set(re.findall(r"(?m)^module\s+(\S+)\s*\(", pathlib.Path(ffwrap_path).read_text()))
+ntxt = pathlib.Path(net_path).read_text()
+used = (set(re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:_|\w|\\)", ntxt))
+        - {"module", "endmodule", "input", "output", "inout", "wire", "reg", "assign"} - ff_mods)
+ltxt = pathlib.Path(lib_path).read_text(errors="replace")
+def conv_expr(expr: str) -> str:
+    e = expr.strip()
+    e = re.sub(r"([A-Za-z0-9_]+)\s*'", r"(~\1)", e)
+    for _ in range(4):
+        e = re.sub(r"([A-Za-z0-9_)])\s+([A-Za-z_(~!])", r"\1 & \2", e)
+    e = e.replace("*", "&").replace("+", "|").replace("!", "~")
+    return e
+mods = []
+for m in re.finditer(r"(?m)^  cell\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", ltxt):
+    cname = m.group(1)
+    if cname not in used: continue
+    depth, pos = 1, m.end()
+    while pos < len(ltxt) and depth > 0:
+        if ltxt[pos] == "{": depth += 1
+        elif ltxt[pos] == "}": depth -= 1
+        pos += 1
+    body = ltxt[m.end():pos-1]
+    inputs, outputs, assigns = [], [], []
+    for pm in re.finditer(r"\bpin\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", body):
+        pname = pm.group(1)
+        d, q = 1, pm.end()
+        while q < len(body) and d > 0:
+            if body[q] == "{": d += 1
+            elif body[q] == "}": d -= 1
+            q += 1
+        pb = body[pm.end():q-1]
+        md = re.search(r"direction\s*:\s*\"?(\w+)\"?", pb)
+        if not md: continue
+        if md.group(1) == "input": inputs.append(pname)
+        elif md.group(1) == "output":
+            outputs.append(pname)
+            mf = re.search(r"function\s*:\s*\"([^\"]+)\"", pb)
+            if mf: assigns.append(f"  assign {pname} = {conv_expr(mf.group(1))};")
+    ports = inputs + outputs
+    lines = [f"module {cname}({', '.join(ports)});"]
+    if inputs: lines.append(f"  input {', '.join(inputs)};")
+    if outputs: lines.append(f"  output {', '.join(outputs)};")
+    lines.extend(assigns)
+    lines.append("endmodule\n")
+    mods.append("\n".join(lines))
+pathlib.Path(out_v).write_text("\n".join(mods))
+PY
+  "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t12.v;
+    hierarchy -check -top top_t12; proc; flatten; opt_clean; async2sync;
+    design -stash gold_d;
+    read_verilog $TMP_DIR/t12_${node}_comb.v $TMP_DIR/t12_${node}_ffwrap.v $TMP_DIR/t12_${node}_mbff.v;
+    hierarchy -check -top top_t12; proc; flatten; opt_clean; async2sync;
+    rename top_t12 gate;
+    design -copy-from gold_d -as gold top_t12;
+    equiv_make gold gate equiv;
+    hierarchy -top equiv;
+    equiv_simple;
+    equiv_induct;
+    equiv_status -assert;
+  "
+  python3 - "$node" "$TMP_DIR/t12_${node}.json" "$TMP_DIR/t12_${node}_debank.json" <<'PY'
+import json, sys
+node = sys.argv[1]
+d = json.load(open(sys.argv[2]))
+db = json.load(open(sys.argv[3]))
+assert d["schema"] == "phoenix.yosys.mbff.v1", d
+assert d["mbff4_created"] >= 1 and d["mbff2_created"] >= 1, d
+assert d["clock_pin_count_reduction_pct"] > 50.0, d
+assert db["mbffs_debanked"] >= 1, db
+if node in ("mock7", "mock3"):
+    assert d["clock_cap_reduction_pct"] > 40.0, d
+if node == "mock7":
+    assert d["ff_area_reduction_pct"] > 0.0, d
+print(f"  T12 PASS [{node}]:", {"mbff2": d["mbff2_created"], "mbff4": d["mbff4_created"], "debanked": db["mbffs_debanked"], "clk_pin_red%": round(d["clock_pin_count_reduction_pct"], 1), "clk_cap_red%": round(d["clock_cap_reduction_pct"], 1), "area_red%": round(d["ff_area_reduction_pct"], 1), "leak_red%": round(d["ff_leakage_reduction_pct"], 1)})
+PY
+done
+
+echo "[T13] phoenix_retime -min_area on enable-FF pipeline + -witness_json + seq equiv..."
+cat > "$TMP_DIR/t13.v" <<'EOF'
+module top_t13(input clk, en, input a, b, c, d, output y);
+  reg r_ab, r_c, r_d, r_a, r_b;
+  initial begin r_ab = 1'b0; r_c = 1'b0; r_d = 1'b0; r_a = 1'b0; r_b = 1'b0; end
+  always @(posedge clk) if (en) begin
+    r_ab <= a & b;
+    r_c  <= c;
+    r_d  <= d;
+    r_a  <= a;
+    r_b  <= b;
+  end
+  wire w1 = r_ab ^ r_c;
+  wire w2 = w1 ^ r_d;
+  wire w3 = w2 & r_a;
+  assign y = w3 | r_b;
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t13.v;
+  hierarchy -check -top top_t13; proc; techmap; opt -fast;
+  rename top_t13 gold;
+  copy gold gate;
+  select gate;
+  phoenix_retime -min_area -witness_json $TMP_DIR/t13_wit.json -report_json $TMP_DIR/t13_rt.json;
+  select -clear;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t13_rt.json" "$TMP_DIR/t13_wit.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+w = json.load(open(sys.argv[2]))
+assert r["schema"] == "phoenix.yosys.retime.v1" and r["min_area"] is True and r["feasible"] is True, r
+assert r["period_after_ps"] < r["period_before_ps"], r
+assert r["nodes_retimed"] >= 1, r
+assert w["schema"] == "phoenix.yosys.retime_witness.v1" and len(w["latch_shift_witness"]) >= 1, w
+print("  T13 PASS:", {"period": f"{r['period_before_ps']}->{r['period_after_ps']}", "ffs": f"{r['ffs_before']}->{r['ffs_after']}", "moved": r["nodes_retimed"], "witness_entries": len(w["latch_shift_witness"])})
+PY
+
+echo "[T14] phoenix_eco_patch -use_spare_ga cone-diff ECO on mock28 & mock3 (>80% preserved + equiv)..."
+cat > "$TMP_DIR/t14_old.v" <<'EOF'
+module top_t14(input [3:0] a, b, output y0, y1, y2, y3, y4, y5, y6, y7);
+  assign y0 = (a[0] & b[0]) ^ (a[1] & b[1]);
+  assign y1 = (a[1] | b[1]) & (a[2] ^ b[2]);
+  assign y2 = (a[2] & b[2]) | (a[3] & b[3]);
+  assign y3 = (a[3] ^ b[3]) & (a[0] | b[0]);
+  assign y4 = ~(a[0] & b[2]) ^ (a[1] | b[3]);
+  assign y5 = (a[1] & b[3]) | (a[2] ^ b[0]);
+  assign y6 = (a[2] ^ b[1]) & ~(a[3] & b[0]);
+  assign y7 = (a[3] | b[2]) ^ (a[0] & b[1]);
+endmodule
+EOF
+cat > "$TMP_DIR/t14_rev.v" <<'EOF'
+module top_t14(input [3:0] a, b, output y0, y1, y2, y3, y4, y5, y6, y7);
+  assign y0 = (a[0] & b[0]) ^ (a[1] & b[1]);
+  assign y1 = (a[1] | b[1]) & (a[2] ^ b[2]);
+  assign y2 = (a[2] & b[2]) | (a[3] & b[3]);
+  assign y3 = (a[3] ^ b[3]) | (~a[0] & b[1]); // ECO patch target: lane 3 only!
+  assign y4 = ~(a[0] & b[2]) ^ (a[1] | b[3]);
+  assign y5 = (a[1] & b[3]) | (a[2] ^ b[0]);
+  assign y6 = (a[2] ^ b[1]) & ~(a[3] & b[0]);
+  assign y7 = (a[3] | b[2]) ^ (a[0] & b[1]);
+endmodule
+EOF
+for node in mock28 mock3; do
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TMP_DIR/${node}_rvt.lib;
+    read_verilog $TMP_DIR/t14_old.v;
+    hierarchy -check -top top_t14; proc; techmap; opt -fast;
+    abc -liberty $TMP_DIR/${node}_rvt.lib;
+    write_verilog -noattr $TMP_DIR/t14_${node}_old_mapped.v;
+  "
+  "$YOSYS_BIN" -q -p "
+    phoenix_eco_patch -golden_impl $TMP_DIR/t14_${node}_old_mapped.v -revised_rtl $TMP_DIR/t14_rev.v -liberty $TMP_DIR/${node}_rvt.lib -use_spare_ga -manifest_json $TMP_DIR/t14_${node}_manifest.json -patched_verilog $TMP_DIR/t14_${node}_patched.v;
+  "
+  python3 "$TMP_DIR/lib2simv.py" "$TMP_DIR/${node}_rvt.lib" "$TMP_DIR/t14_${node}_patched.v" "$TMP_DIR/t14_${node}_sim.v"
+  "$YOSYS_BIN" -q -p "
+    read_verilog $TMP_DIR/t14_rev.v;
+    hierarchy -check -top top_t14; proc; flatten; opt_clean;
+    design -stash gold_d;
+    read_verilog $TMP_DIR/t14_${node}_sim.v $TMP_DIR/t14_${node}_patched.v;
+    hierarchy -check -top top_t14; proc; flatten; opt_clean;
+    rename top_t14 gate;
+    design -copy-from gold_d -as gold top_t14;
+    equiv_make gold gate equiv;
+    hierarchy -top equiv;
+    equiv_simple;
+    equiv_status -assert;
+  "
+  python3 - "$node" "$TMP_DIR/t14_${node}_manifest.json" <<'PY'
+import json, sys
+node = sys.argv[1]
+m = json.load(open(sys.argv[2]))
+assert m["schema"] == "yosys-asic-change-v1", m
+assert m["preserved_ratio"] > 0.80, m
+assert m["patched_cones"] == ["y3[0]"], m
+assert m["spare_ga_cells_total"] >= 1, m
+for cname in m["spare_ga_cells_used"]:
+    if node == "mock28": assert cname.startswith("G"), cname
+    else: assert cname.startswith("gt3_6t_ga"), cname
+print(f"  T14 PASS [{node}]:", {"untouched": f"{m['untouched_instances']}/{m['total_orig_instances']}", "preserved_pct": round(100*m["preserved_ratio"], 1), "cones": m["patched_cones"], "ga_used": m["spare_ga_cells_used"]})
+PY
+done
+
+echo "[T15] End-to-end physical synth flow (egraph -> mig_xag -> hier_synth -> ispatial -> asic_opt -> mbff -> dft + formal proof)..."
+cat > "$TMP_DIR/t15.v" <<'EOF'
+module leaf_t15(input [3:0] a, b, output [3:0] y);
+  wire [3:0] t = (a * 4'd2) - a;
+  assign y = t ^ (b ^ (b & a));
+endmodule
+module top_t15(input clk, rst_n, input [3:0] a, b, output reg [3:0] q_a, output reg [3:0] q_b);
+  wire [3:0] w0, w1;
+  leaf_t15 u0(.a(a), .b(b), .y(w0));
+  leaf_t15 u1(.a(w0), .b(a), .y(w1));
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin q_a <= 4'd0; q_b <= 4'd0; end
+    else begin q_a <= w0; q_b <= w1; end
+  end
+endmodule
+EOF
+mkdir -p "$TMP_DIR/t15_cache"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock3_multivt.lib;
+  read_verilog $TMP_DIR/t15.v;
+  hierarchy -check -top top_t15; proc;
+  phoenix_egraph_opt -mode balanced;
+  techmap; opt -fast;
+  phoenix_mig_xag -mode depth;
+  phoenix_hier_synth -top top_t15 -liberty $TMP_DIR/mock3_multivt.lib -cache_dir $TMP_DIR/t15_cache -threads 2;
+  flatten; opt_clean;
+  phoenix_ispatial -liberty $TMP_DIR/mock3_multivt.lib -die_um 35,35 -max_fanout 4;
+  phoenix_asic_opt -liberty $TMP_DIR/mock3_multivt.lib -node mock3 -temp_c 85 -cte_stress_mpa 100;
+  phoenix_mbff -liberty $TMP_DIR/mock3_multivt.lib -max_dist_um 50.0 -sim_wrappers $TMP_DIR/t15_ffwrap.v -report_json $TMP_DIR/t15_mbff.json;
+  write_verilog -noattr $TMP_DIR/t15_phys.v;
+"
+python3 - "$TMP_DIR/mock3_multivt.lib" "$TMP_DIR/t15_phys.v" "$TMP_DIR/t15_ffwrap.v" "$TMP_DIR/t15_comb.v" <<'PY'
+import pathlib, re, sys
+lib_path, net_path, ffwrap_path, out_v = sys.argv[1:5]
+ff_mods = set(re.findall(r"(?m)^module\s+(\S+)\s*\(", pathlib.Path(ffwrap_path).read_text()))
+ntxt = pathlib.Path(net_path).read_text()
+used = (set(re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:_|\w|\\)", ntxt))
+        - {"module", "endmodule", "input", "output", "inout", "wire", "reg", "assign"} - ff_mods)
+ltxt = pathlib.Path(lib_path).read_text(errors="replace")
+def conv_expr(expr: str) -> str:
+    e = expr.strip()
+    e = re.sub(r"([A-Za-z0-9_]+)\s*'", r"(~\1)", e)
+    for _ in range(4):
+        e = re.sub(r"([A-Za-z0-9_)])\s+([A-Za-z_(~!])", r"\1 & \2", e)
+    e = e.replace("*", "&").replace("+", "|").replace("!", "~")
+    return e
+mods = []
+for m in re.finditer(r"(?m)^  cell\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", ltxt):
+    cname = m.group(1)
+    if cname not in used: continue
+    depth, pos = 1, m.end()
+    while pos < len(ltxt) and depth > 0:
+        if ltxt[pos] == "{": depth += 1
+        elif ltxt[pos] == "}": depth -= 1
+        pos += 1
+    body = ltxt[m.end():pos-1]
+    inputs, outputs, assigns = [], [], []
+    for pm in re.finditer(r"\bpin\s*\(\s*\"?([^\"\s)]+)\"?\s*\)\s*\{", body):
+        pname = pm.group(1)
+        d, q = 1, pm.end()
+        while q < len(body) and d > 0:
+            if body[q] == "{": d += 1
+            elif body[q] == "}": d -= 1
+            q += 1
+        pb = body[pm.end():q-1]
+        md = re.search(r"direction\s*:\s*\"?(\w+)\"?", pb)
+        if not md: continue
+        if md.group(1) == "input": inputs.append(pname)
+        elif md.group(1) == "output":
+            outputs.append(pname)
+            mf = re.search(r"function\s*:\s*\"([^\"]+)\"", pb)
+            if mf: assigns.append(f"  assign {pname} = {conv_expr(mf.group(1))};")
+    ports = inputs + outputs
+    lines = [f"module {cname}({', '.join(ports)});"]
+    if inputs: lines.append(f"  input {', '.join(inputs)};")
+    if outputs: lines.append(f"  output {', '.join(outputs)};")
+    lines.extend(assigns)
+    lines.append("endmodule\n")
+    mods.append("\n".join(lines))
+pathlib.Path(out_v).write_text("\n".join(mods))
+PY
+# Formal proof of post-MBFF physical netlist vs golden RTL + DFT stage (scan_en=0 equiv)
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t15.v;
+  hierarchy -check -top top_t15; proc; flatten; opt_clean; async2sync;
+  design -stash gold_d;
+  read_verilog $TMP_DIR/t15_comb.v $TMP_DIR/t15_ffwrap.v $TMP_DIR/t15_phys.v;
+  hierarchy -check -top top_t15; proc; flatten; opt_clean; async2sync;
+  rename top_t15 gate;
+  design -copy-from gold_d -as gold top_t15;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+# Build DFT-checked netlist with posedge $_DFF_P_ (mission-mode wrapper tie-off)
+cat > "$TMP_DIR/t15_dft.v" <<'EOF'
+module top_t15_dft(input clk, input [3:0] a, b, output reg [3:0] q_a, q_b);
+  initial begin q_a = 4'd0; q_b = 4'd0; end
+  wire [3:0] w0 = ((a * 4'd2) - a) ^ (b ^ (b & a));
+  wire [3:0] w1 = ((w0 * 4'd2) - w0) ^ (a ^ (a & w0));
+  always @(posedge clk) begin q_a <= w0; q_b <= w1; end
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t15_dft.v;
+  hierarchy -check -top top_t15_dft; proc;
+  phoenix_egraph_opt -mode balanced;
+  techmap; opt -fast;
+  phoenix_mig_xag -mode depth;
+  write_verilog -noattr $TMP_DIR/t15_dft_gold.v;
+  phoenix_dft -chains 4 -edt_channels 2 -report_json $TMP_DIR/t15_dft.json;
+  write_verilog -noattr $TMP_DIR/t15_dft_gate.v;
+"
+cat > "$TMP_DIR/t15_dft_wrap.v" <<'EOF'
+module top_t15_dft_wrap(input clk, input [3:0] a, b, output [3:0] q_a, q_b);
+  wire [1:0] unused_so;
+  top_t15_dft u_dut(.clk(clk), .a(a), .b(b), .q_a(q_a), .q_b(q_b), .scan_en(1'b0), .edt_si(2'b00), .edt_so(unused_so));
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t15_dft_gold.v;
+  hierarchy -check -top top_t15_dft; proc; opt_clean; rename top_t15_dft gold;
+  design -stash gd;
+  read_verilog $TMP_DIR/t15_dft_gate.v $TMP_DIR/t15_dft_wrap.v;
+  hierarchy -check -top top_t15_dft_wrap; proc; flatten; opt_clean;
+  rename top_t15_dft_wrap gate;
+  design -copy-from gd -as gold gold;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t15_mbff.json" "$TMP_DIR/t15_dft.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+d = json.load(open(sys.argv[2]))
+assert m["mbff4_created"] >= 1, m
+assert d["scan_chains"] == 4 and d["scan_ffs"] == 8, d
+print("  T15 PASS:", {"mbff4": m["mbff4_created"], "clk_cap_red%": round(m["clock_cap_reduction_pct"], 1), "scan_ffs": d["scan_ffs"], "chains": d["scan_chains"], "edt_ratio": d["compression_ratio"]})
+PY
+
+echo "ALL 16/16 PHOENIX YOSYS-DEV TESTS (T0-T15) PASSED"

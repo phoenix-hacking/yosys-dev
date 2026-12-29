@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Phoenix ASIC Toolchain Lock Schema v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "baseline_stock_yosys",
+    "phoenix_fork_yosys",
+    "submodules",
+    "compiler_toolchain",
+    "eda_physical_toolchain",
+    "pdk_and_libraries",
+    "host_environment"
+  ],
+  "properties": {
+    "schema": {
+      "const": "phoenix.asic.toolchain_lock.v1"
+    }
+  }
+}

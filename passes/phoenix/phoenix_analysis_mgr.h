@@ -23,8 +23,27 @@ namespace Phoenix {
 // Self-contained FIPS 180-4 SHA-256 (zero external OpenSSL dependency)
 std::string sha256_hex(const std::string &data);
 std::string sha256_file_hex(const std::string &path);
+bool sha256_kat_selftest(std::string *detail_json = nullptr);
+std::string producer_binary_sha256();
+std::string abc_binary_sha256(const std::string &override_exe = "");
 uint64_t fnv1a64(const std::string &data);
 std::string json_escape(const std::string &s);
+
+// CAS-02: Canonical length-delimited big-endian field-tagged encoder with domain/schema separation
+class CanonicalKeyEncoder {
+public:
+	CanonicalKeyEncoder(const std::string &domain, const std::string &schema_version);
+	void add_field(const std::string &tag, const std::string &value);
+	void add_u64(const std::string &tag, uint64_t value);
+	void add_list(const std::string &tag, const std::vector<std::string> &items);
+	std::string digest_hex() const;
+	const std::string &raw_bytes() const { return buf_; }
+
+private:
+	void put_u16_be(uint16_t v);
+	void put_u64_be(uint64_t v);
+	std::string buf_;
+};
 
 struct ModuleAnalysisSummary {
 	RTLIL::IdString name;
@@ -133,6 +152,11 @@ struct PhoenixTelemetry {
 	double egraph_cost_after = 0.0;
 	uint64_t map_cache_hits = 0;
 	uint64_t map_cache_misses = 0;
+	uint64_t map_cache_rejections = 0;
+	uint64_t map_cache_bypasses = 0;
+	uint64_t mapper_executions = 0;
+	uint64_t mapper_skipped = 0;
+	uint64_t cache_fs_inspections = 0;
 	double map_cache_cold_ms = 0.0;
 	double map_cache_hit_ms = 0.0;
 	int lr_iters_run = 0;

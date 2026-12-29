@@ -6,11 +6,21 @@ on:
     paths:
       - "passes/phoenix/**"
       - "tests/phoenix/**"
+      - "tools/**"
+      - "integrations/openlane/**"
+      - "docs/asic-roadmap/**"
+      - "ASIC_EXECUTION_PLAN.md"
+      - "ASIC_PROGRESS.md"
       - ".github/workflows/phoenix_asic_ci.yml"
   pull_request:
     paths:
       - "passes/phoenix/**"
       - "tests/phoenix/**"
+      - "tools/**"
+      - "integrations/openlane/**"
+      - "docs/asic-roadmap/**"
+      - "ASIC_EXECUTION_PLAN.md"
+      - "ASIC_PROGRESS.md"
   workflow_dispatch:
 
 jobs:
@@ -26,39 +36,56 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build python3 flex bison \
-            libreadline-dev gawk tcl-dev libffi-dev git zlib1g-dev pkg-config
+            libreadline-dev gawk tcl-dev libffi-dev git zlib1g-dev pkg-config iverilog
 
-      - name: Assert zero tracked compiled binaries in passes/phoenix
+      - name: Assert zero tracked compiled binaries and audit ASIC progress/evidence consistency
         run: |
           ! git ls-files passes/phoenix | grep -E '\.(o|so|a|exe)$'
+          python3 -B tools/audit_asic_progress.py
 
-      - name: Configure and build yosys-dev out-of-tree
+      - name: Configure and build yosys-dev out-of-tree (C++20 + native read_slang + vendored ABC)
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DENABLE_ABC=ON -DENABLE_SLANG=OFF -DENABLE_TCL=ON
+            -DYOSYS_WITHOUT_SLANG=OFF -DYOSYS_WITHOUT_ABC=OFF -DYOSYS_WITHOUT_TCL=OFF
           cmake --build build -j"$(nproc)"
 
-      - name: Verify all 18 Phoenix passes registered and run unit checks
+      - name: Verify read_slang + 18 Phoenix passes registered and run M0/M1 unit checks
         run: |
           ./build/yosys -V
-          ./build/yosys -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share"
+          ./build/yosys -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share"
+          ./build/yosys -q -p "phoenix_cas_audit -selftest"
           if [ -d "${{ github.workspace }}/../pdks/mock28" ]; then
             PHOENIX_PDKS_ROOT="${{ github.workspace }}/../pdks" YOSYS_BIN=./build/yosys bash tests/phoenix/run_phoenix_tests.sh
           else
-            ./build/yosys -q -p "read_verilog - <<'EOF'
-            module t(input clk, input [7:0] a, b, c, output [7:0] y);
-              wire [7:0] p = a * b;
-              assign y = p + c;
-            endmodule
-            EOF
-            " || true
             python3 - <<'PY'
-            import subprocess, tempfile, pathlib
+            import json, pathlib, subprocess, tempfile
             ys = "./build/yosys"
+            tiny_lib = "tests/phoenix/tiny_asic_m0.lib"
+            tiny_cells = "tests/phoenix/tiny_asic_m0_cells.v"
             with tempfile.TemporaryDirectory() as td:
-                v = pathlib.Path(td) / "t.v"
-                v.write_text("module top(input [7:0] a, b, c, output [7:0] y); wire [7:0] p = a * b; assign y = p + c; endmodule\n")
-                subprocess.run([ys, "-q", "-p", f"read_verilog {v}; hierarchy -top top; proc; rename top g; copy g d; select d; phoenix_datapath -adder kogge_stone -booth_wallace -mac_fuse; select -clear; equiv_make g d e; hierarchy -top e; equiv_simple; equiv_status -assert;"], check=True)
-                print("Standalone datapath CI check PASS")
+                tdp = pathlib.Path(td)
+                sv = tdp / "t.sv"
+                sv.write_text(
+                    "package p; typedef struct packed { logic [3:0] a, b; } s_t; endpackage\n"
+                    "module top(input logic clk, input p::s_t s, output logic [3:0] y);\n"
+                    "  always_ff @(posedge clk) y <= s.a + s.b;\n"
+                    "endmodule\n"
+                )
+                cdir = tdp / "cache"
+                st1 = tdp / "cold.json"
+                st2 = tdp / "warm.json"
+                chg = tdp / "change.json"
+                subprocess.run([ys, "-q", "-p",
+                    f"read_liberty -lib {tiny_lib}; read_slang --top top {sv}; hierarchy -check -top top; proc; "
+                    f"phoenix_hier_synth -top top -liberty {tiny_lib} -cache_dir {cdir} -stats_json {st1};"], check=True)
+                subprocess.run([ys, "-q", "-p",
+                    f"read_liberty -lib {tiny_lib}; read_slang --top top {sv}; hierarchy -check -top top; proc; "
+                    f"phoenix_hier_synth -top top -liberty {tiny_lib} -cache_dir {cdir} -assert_zero_mapper_execs "
+                    f"-prev_state_json {st1} -change_manifest {chg} -stats_json {st2};"], check=True)
+                w = json.loads(st2.read_text())
+                m = json.loads(chg.read_text())
+                assert w["hits"] == 1 and w["mapper_executions"] == 0, w
+                assert m["schema"] == "yosys-asic-change-v1", m
+                print("Standalone read_slang + CAS/MAP + yosys-asic-change-v1 CI check PASS")
             PY
           fi

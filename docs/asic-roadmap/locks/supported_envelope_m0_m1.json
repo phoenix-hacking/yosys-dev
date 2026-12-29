@@ -1,0 +1,23 @@
+{
+  "schema": "phoenix.asic.supported_envelope.v1",
+  "milestone_scope": "M0_M1",
+  "frontends": [
+    "read_verilog -sv (Verilog-2005 / SV subset)",
+    "read_slang (IEEE 1800-2023 SystemVerilog)"
+  ],
+  "primary_physical_pdk": "mock28 (mock28_stdcell_svt, 0.90V TT 25C primary, SS 0.81V 125C / FF 0.99V -40C signoff)",
+  "fast_regression_library": "tests/phoenix/tiny_asic_m0.lib + tiny_asic_m0_cells.v (ISC license)",
+  "sequential_semantics": "Positive-edge DFFs with async active-low clear/preset or sync reset; single clock domain in M0/M1 physical smoke",
+  "memory_policy": "Small register arrays (<256 bits) lowered deterministically; large SRAM macros deferred to M3 MEM-01..12",
+  "synthesis_recipes": {
+    "stock_clean": "synth -top <top> -noabc; dfflibmap -liberty <lib>; abc -liberty <lib> -D <ps>; hilomap; insbuf",
+    "fork_clean": "phoenix_hier_synth -disable_cache -mapper abc -D <ps>; flatten; hilomap; insbuf",
+    "fork_incremental": "phoenix_hier_synth -cache_dir <external_dir> -mapper abc -D <ps> -change_manifest <out.json>; flatten; hilomap; insbuf"
+  },
+  "explicitly_unsupported_in_m0_m1": [
+    "Internal multi-driver tri-state buses",
+    "Unclocked transparent latch inference without explicit latch map",
+    "Physical ODB/routing incremental ECO reuse (disabled until M7 ECO-01..12 gates pass)",
+    "Multi-voltage UPF physical placement/routing (logical UPF covered in T8; physical UPF outside M0/M1)"
+  ]
+}

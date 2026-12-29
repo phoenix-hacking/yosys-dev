@@ -9,6 +9,9 @@
 #include "kernel/yosys.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -24,24 +27,47 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string json_str_field(const std::string &json, const std::string &key) {
-	std::string tag = "\"" + key + "\":\"";
-	auto pos = json.find(tag);
+	std::string pat = "\"" + key + "\"";
+	auto pos = json.find(pat);
 	if (pos == std::string::npos) return "";
-	auto s = pos + tag.size();
+	pos = json.find(':', pos + pat.size());
+	if (pos == std::string::npos) return "";
+	++pos;
+	while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+	if (pos >= json.size() || json[pos] != '"') return "";
+	auto s = pos + 1;
 	auto e = json.find('"', s);
 	if (e == std::string::npos) return "";
 	return json.substr(s, e - s);
 }
 
+uint64_t json_u64_field(const std::string &json, const std::string &key, bool *found = nullptr) {
+	if (found) *found = false;
+	std::string pat = "\"" + key + "\"";
+	auto pos = json.find(pat);
+	if (pos == std::string::npos) return 0;
+	pos = json.find(':', pos + pat.size());
+	if (pos == std::string::npos) return 0;
+	++pos;
+	while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+	if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) return 0;
+	char *endp = nullptr;
+	unsigned long long v = std::strtoull(json.c_str() + pos, &endp, 10);
+	if (!endp || endp == json.c_str() + pos) return 0;
+	if (found) *found = true;
+	return static_cast<uint64_t>(v);
+}
+
 struct PhoenixCasAuditPass : public Pass {
-	PhoenixCasAuditPass() : Pass("phoenix_cas_audit", "audit SHA-256 and RTLIL integrity of phoenix_map_cache entries") {}
+	PhoenixCasAuditPass() : Pass("phoenix_cas_audit", "audit SHA-256, schema, and RTLIL integrity of phoenix_map_cache entries") {}
 
 	void help() override {
 		log("\n");
-		log("    phoenix_cas_audit -cache_dir <dir> [-inject_corrupt] [-evict_bad] [-report_json <file>]\n");
+		log("    phoenix_cas_audit [-cache_dir <dir>] [-selftest] [-inject_corrupt] [-evict_bad] [-report_json <file>]\n");
 		log("\n");
-		log("Validate all *.il/*.meta.json entries produced by phoenix_map_cache using\n");
-		log("FIPS 180-4 SHA-256 verification and scratch read_rtlil parsing.\n");
+		log("Validate all *.il/*.meta.json (`phoenix.cas.manifest.v1`) entries produced by phoenix_map_cache\n");
+		log("using FIPS 180-4 SHA-256 verification, byte-length checks, and isolated read_rtlil parsing.\n");
+		log("With -selftest, runs NIST FIPS 180-4 SHA-256 KAT, streaming, 1MB, and CanonicalKeyEncoder checks.\n");
 		log("\n");
 	}
 
@@ -49,109 +75,143 @@ struct PhoenixCasAuditPass : public Pass {
 		log_header(design, "Executing PHOENIX_CAS_AUDIT pass.\n");
 
 		std::string cache_dir;
+		bool run_selftest = false;
 		bool inject_corrupt = false;
 		bool evict_bad = false;
 		std::string report_json;
 
+		auto unquote = [](const std::string &s) -> std::string {
+			if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
+				return s.substr(1, s.size() - 2);
+			return s;
+		};
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
-			if (args[argidx] == "-cache_dir" && argidx + 1 < args.size()) { cache_dir = args[++argidx]; continue; }
+			if (args[argidx] == "-cache_dir" && argidx + 1 < args.size()) { cache_dir = unquote(args[++argidx]); continue; }
+			if (args[argidx] == "-selftest") { run_selftest = true; continue; }
 			if (args[argidx] == "-inject_corrupt") { inject_corrupt = true; continue; }
 			if (args[argidx] == "-evict_bad") { evict_bad = true; continue; }
-			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) { report_json = args[++argidx]; continue; }
+			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) { report_json = unquote(args[++argidx]); continue; }
 			break;
 		}
 		extra_args(args, argidx, design);
 
-		if (cache_dir.empty()) log_cmd_error("Missing required -cache_dir <dir>.\n");
-		fs::path root(cache_dir);
-		if (!fs::is_directory(root)) log_error("phoenix_cas_audit: directory not found '%s'.\n", cache_dir.c_str());
+		if (cache_dir.empty() && !run_selftest)
+			log_cmd_error("Missing required -cache_dir <dir> (or -selftest).\n");
 
-		std::vector<fs::path> il_files;
-		for (const auto &ent : fs::directory_iterator(root)) {
-			if (ent.is_regular_file() && ent.path().extension() == ".il") il_files.push_back(ent.path());
-		}
-		std::sort(il_files.begin(), il_files.end());
-
-		std::string injected_file;
-		if (inject_corrupt && !il_files.empty()) {
-			const fs::path &target = il_files.front();
-			std::ifstream ifs(target, std::ios::binary);
-			std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-			ifs.close();
-			if (!data.empty()) {
-				size_t pos = data.size() / 2;
-				data[pos] = (data[pos] == 'A') ? 'B' : 'A';
-				std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
-				ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-				injected_file = target.filename().string();
-			}
+		std::string selftest_json = "null";
+		bool selftest_ok = true;
+		if (run_selftest) {
+			selftest_ok = sha256_kat_selftest(&selftest_json);
+			if (!selftest_ok)
+				log_error("phoenix_cas_audit -selftest FAILED: %s\n", selftest_json.c_str());
+			log("phoenix_cas_audit -selftest PASS: %s\n", selftest_json.c_str());
 		}
 
 		int checked = 0, valid = 0, corrupt = 0, evicted = 0;
+		std::string injected_file;
 		std::vector<std::string> bad_keys;
-		for (const auto &il_path : il_files) {
-			++checked;
-			std::string key = il_path.stem().string();
-			fs::path meta_path = root / (key + ".meta.json");
-			bool ok = true;
-			std::string reason;
 
-			if (!fs::exists(meta_path)) {
-				ok = false;
-				reason = "missing_meta_json";
-			} else {
-				std::ifstream mfs(meta_path);
-				std::string mtxt((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
-				std::string mkey = json_str_field(mtxt, "key");
-				if (mkey != key) {
-					ok = false;
-					reason = "key_mismatch";
-				}
-				std::string exp_sha = json_str_field(mtxt, "il_sha256");
-				if (ok && !exp_sha.empty()) {
-					std::string act_sha = sha256_file_hex(il_path.string());
-					if (act_sha != exp_sha) {
-						ok = false;
-						reason = "sha256_mismatch";
-					}
+		if (!cache_dir.empty()) {
+			fs::path root(cache_dir);
+			if (!fs::is_directory(root))
+				log_error("phoenix_cas_audit: directory not found '%s'.\n", cache_dir.c_str());
+
+			std::vector<fs::path> il_files;
+			for (const auto &ent : fs::directory_iterator(root)) {
+				if (ent.is_regular_file() && ent.path().extension() == ".il")
+					il_files.push_back(ent.path());
+			}
+			std::sort(il_files.begin(), il_files.end());
+
+			if (inject_corrupt && !il_files.empty()) {
+				const fs::path &target = il_files.front();
+				std::ifstream ifs(target, std::ios::binary);
+				std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+				ifs.close();
+				if (!data.empty()) {
+					size_t pos = data.size() / 2;
+					data[pos] = (data[pos] == 'A') ? 'B' : 'A';
+					std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+					ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+					injected_file = target.filename().string();
 				}
 			}
 
-			if (ok) {
-				try {
+			for (const auto &il_path : il_files) {
+				++checked;
+				std::string key = il_path.stem().string();
+				fs::path meta_path = root / (key + ".meta.json");
+				bool ok = true;
+				std::string reason;
+
+				if (!fs::exists(meta_path)) {
+					ok = false;
+					reason = "missing_meta_json";
+				} else {
+					std::ifstream mfs(meta_path);
+					std::string mtxt((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+					std::string schema = json_str_field(mtxt, "schema");
+					if (!schema.empty() && schema != "phoenix.cas.manifest.v1") {
+						ok = false;
+						reason = "schema_version_mismatch";
+					}
+					std::string mkey = json_str_field(mtxt, "key");
+					if (ok && mkey != key) {
+						ok = false;
+						reason = "key_mismatch";
+					}
+					bool has_bytes = false;
+					uint64_t exp_bytes = json_u64_field(mtxt, "il_bytes", &has_bytes);
+					if (ok && has_bytes) {
+						std::error_code ec;
+						uint64_t act_bytes = static_cast<uint64_t>(fs::file_size(il_path, ec));
+						if (ec || act_bytes != exp_bytes) {
+							ok = false;
+							reason = "size_mismatch";
+						}
+					}
+					std::string exp_sha = json_str_field(mtxt, "il_sha256");
+					if (ok && !exp_sha.empty()) {
+						std::string act_sha = sha256_file_hex(il_path.string());
+						if (act_sha != exp_sha) {
+							ok = false;
+							reason = "sha256_mismatch";
+						}
+					}
+				}
+
+				if (ok) {
 					RTLIL::Design scratch;
 					Pass::call(&scratch, std::vector<std::string>{"read_rtlil", il_path.string()});
 					if (scratch.modules_.empty()) {
 						ok = false;
 						reason = "empty_rtlil";
 					}
-				} catch (...) {
-					ok = false;
-					reason = "parse_error";
 				}
-			}
 
-			if (ok) {
-				++valid;
-			} else {
-				++corrupt;
-				bad_keys.push_back(key + ":" + reason);
-				if (evict_bad) {
-					std::error_code ec;
-					fs::remove(il_path, ec);
-					fs::remove(meta_path, ec);
-					++evicted;
+				if (ok) {
+					++valid;
+				} else {
+					++corrupt;
+					bad_keys.push_back(key + ":" + reason);
+					if (evict_bad) {
+						std::error_code ec;
+						fs::remove(il_path, ec);
+						fs::remove(meta_path, ec);
+						++evicted;
+					}
 				}
 			}
+			log("phoenix_cas_audit: checked=%d valid=%d corrupt=%d evicted=%d\n", checked, valid, corrupt, evicted);
 		}
-
-		log("phoenix_cas_audit: checked=%d valid=%d corrupt=%d evicted=%d\n", checked, valid, corrupt, evicted);
 
 		if (!report_json.empty()) {
 			std::ostringstream oss;
 			oss << "{\n"
 			    << "  \"schema\": \"phoenix.yosys.cas_audit.v1\",\n"
+			    << "  \"selftest_ok\": " << (selftest_ok ? "true" : "false") << ",\n"
+			    << "  \"selftest\": " << selftest_json << ",\n"
 			    << "  \"checked\": " << checked << ",\n"
 			    << "  \"valid\": " << valid << ",\n"
 			    << "  \"corrupt\": " << corrupt << ",\n"
@@ -185,10 +245,15 @@ struct PhoenixMutateFaultPass : public Pass {
 		std::string kind = "const_flip";
 		std::string report_json;
 
+		auto unquote = [](const std::string &s) -> std::string {
+			if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
+				return s.substr(1, s.size() - 2);
+			return s;
+		};
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
-			if (args[argidx] == "-kind" && argidx + 1 < args.size()) { kind = args[++argidx]; continue; }
-			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) { report_json = args[++argidx]; continue; }
+			if (args[argidx] == "-kind" && argidx + 1 < args.size()) { kind = unquote(args[++argidx]); continue; }
+			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) { report_json = unquote(args[++argidx]); continue; }
 			break;
 		}
 		extra_args(args, argidx, design);
@@ -199,9 +264,12 @@ struct PhoenixMutateFaultPass : public Pass {
 		for (auto *mod : design->selected_modules()) {
 			if (mod->get_blackbox_attribute()) continue;
 
+			std::vector<RTLIL::Wire*> all_wires(mod->wires().begin(), mod->wires().end());
+			std::vector<RTLIL::Cell*> all_cells(mod->cells().begin(), mod->cells().end());
+
 			if (kind == "const_flip") {
 				// Flip LSB of first non-empty constant operand, or invert first output bit
-				for (auto *c : mod->cells()) {
+				for (auto *c : all_cells) {
 					for (auto &conn : c->connections()) {
 						if (!c->input(conn.first)) continue;
 						RTLIL::SigSpec s = conn.second;
@@ -220,7 +288,7 @@ struct PhoenixMutateFaultPass : public Pass {
 				}
 			} else if (kind == "pin_swap") {
 				// Swap A <-> B on first non-commutative cell ($sub, $shl, $shr, $mux) or invert output ordering
-				for (auto *c : mod->cells()) {
+				for (auto *c : all_cells) {
 					if (c->type == ID($sub) || c->type == ID($shl) || c->type == ID($shr) || c->type == ID($mux) || c->type == ID($_MUX_)) {
 						RTLIL::SigSpec a = c->getPort(ID::A);
 						RTLIL::SigSpec b = c->getPort(ID::B);
@@ -232,11 +300,10 @@ struct PhoenixMutateFaultPass : public Pass {
 					}
 				}
 				if (!mutated) {
-					// Swap two bits of a multi-bit output port
-					for (auto *w : mod->wires()) {
+					for (auto *w : all_wires) {
 						if (w->port_output && w->width >= 2) {
 							RTLIL::Wire *nw = mod->addWire(NEW_ID, w->width);
-							for (auto *c : mod->cells()) {
+							for (auto *c : all_cells) {
 								for (auto &conn : c->connections()) {
 									if (!c->output(conn.first)) continue;
 									if (conn.second == RTLIL::SigSpec(w)) {
@@ -257,28 +324,34 @@ struct PhoenixMutateFaultPass : public Pass {
 					}
 				}
 			} else if (kind == "width_trunc") {
-				// Truncate MSB of first multi-bit output driver by forcing it to 0
-				for (auto *w : mod->wires()) {
+				// Truncate MSB of first multi-bit output driver (cell output or continuous assign) by forcing it to 0
+				for (auto *w : all_wires) {
 					if (w->port_output && w->width >= 2) {
 						int msb = w->width - 1;
 						RTLIL::Wire *nw = mod->addWire(NEW_ID, w->width);
 						bool redirected = false;
-						for (auto *c : mod->cells()) {
+						for (auto *c : all_cells) {
 							for (auto &conn : c->connections()) {
 								if (!c->output(conn.first)) continue;
 								RTLIL::SigSpec cs = conn.second;
+								bool c_hit = false;
 								for (int i = 0; i < GetSize(cs); ++i) {
 									if (cs[i] == RTLIL::SigBit(w, msb)) {
 										cs[i] = RTLIL::SigBit(nw, msb);
+										c_hit = true;
 										redirected = true;
 									}
 								}
-								if (redirected) {
-									c->setPort(conn.first, cs);
-									break;
+								if (c_hit) c->setPort(conn.first, cs);
+							}
+						}
+						for (auto &mc : mod->connections_) {
+							for (int i = 0; i < GetSize(mc.first); ++i) {
+								if (mc.first[i] == RTLIL::SigBit(w, msb)) {
+									mc.first[i] = RTLIL::SigBit(nw, msb);
+									redirected = true;
 								}
 							}
-							if (redirected) break;
 						}
 						if (redirected) {
 							mod->connect(RTLIL::SigBit(w, msb), RTLIL::S0);
@@ -289,8 +362,8 @@ struct PhoenixMutateFaultPass : public Pass {
 					}
 				}
 			} else if (kind == "rst_invert") {
-				for (auto *c : mod->cells()) {
-					if (c->type == ID($adff) || c->type == ID($aldff)) {
+				for (auto *c : all_cells) {
+					if (c->type == ID($adff) || c->type == ID($aldff) || c->type == ID($adffe)) {
 						bool pol = c->getParam(ID::ARST_POLARITY).as_bool();
 						c->setParam(ID::ARST_POLARITY, RTLIL::Const(pol ? 0 : 1, 1));
 						mutated = true;
@@ -312,7 +385,7 @@ struct PhoenixMutateFaultPass : public Pass {
 					}
 				}
 			} else if (kind == "drop_term") {
-				for (auto *c : mod->cells()) {
+				for (auto *c : all_cells) {
 					if (c->type == ID($add) || c->type == ID($or) || c->type == ID($xor) || c->type == ID($sub)) {
 						int bw = GetSize(c->getPort(ID::B));
 						c->setPort(ID::B, RTLIL::Const(0, bw));
@@ -333,32 +406,40 @@ struct PhoenixMutateFaultPass : public Pass {
 
 			// Fallback guarantee: invert LSB of first output if pattern absent
 			if (!mutated) {
-				for (auto *w : mod->wires()) {
+				for (auto *w : all_wires) {
 					if (w->port_output && w->width >= 1) {
 						RTLIL::Wire *nw = mod->addWire(NEW_ID, 1);
-						for (auto *c : mod->cells()) {
+						bool hit = false;
+						for (auto *c : all_cells) {
 							for (auto &conn : c->connections()) {
 								if (!c->output(conn.first)) continue;
 								RTLIL::SigSpec cs = conn.second;
-								bool hit = false;
+								bool c_hit = false;
 								for (int i = 0; i < GetSize(cs); ++i) {
 									if (cs[i] == RTLIL::SigBit(w, 0)) {
 										cs[i] = RTLIL::SigBit(nw, 0);
+										c_hit = true;
 										hit = true;
 									}
 								}
-								if (hit) {
-									c->setPort(conn.first, cs);
-									mod->addNotGate(NEW_ID, nw, RTLIL::SigBit(w, 0));
-									mutated = true;
-									detail = "fallback inverted LSB of " + w->name.str();
-									break;
+								if (c_hit) c->setPort(conn.first, cs);
+							}
+						}
+						for (auto &mc : mod->connections_) {
+							for (int i = 0; i < GetSize(mc.first); ++i) {
+								if (mc.first[i] == RTLIL::SigBit(w, 0)) {
+									mc.first[i] = RTLIL::SigBit(nw, 0);
+									hit = true;
 								}
 							}
-							if (mutated) break;
+						}
+						if (hit) {
+							mod->addNotGate(NEW_ID, nw, RTLIL::SigBit(w, 0));
+							mutated = true;
+							detail = "fallback inverted LSB of " + w->name.str();
+							break;
 						}
 					}
-					if (mutated) break;
 				}
 			}
 			if (mutated) {

@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version and Phoenix pass registration (18 passes)..."
+echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (18 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share" >/dev/null
+"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -1415,4 +1415,450 @@ print(f"  T18 PASS [{node}]:", {
 PY
 done
 
-echo "ALL 19/19 PHOENIX YOSYS-DEV TESTS (T0-T18) PASSED"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TINY_LIB="$SCRIPT_DIR/tiny_asic_m0.lib"
+TINY_CELLS="$SCRIPT_DIR/tiny_asic_m0_cells.v"
+
+echo "[T19] Native C++20 read_slang IEEE 1800-2023 SV (package, struct/union packed, enum, parameterized interface+modport, multi-dim packed arrays) -> phoenix_cut_map + equiv_induct..."
+cat > "$TMP_DIR/t19_sv23.sv" <<'EOF'
+package phx_sv23_pkg;
+  typedef enum logic [1:0] {
+    ALU_ADD = 2'd0,
+    ALU_SUB = 2'd1,
+    ALU_XOR = 2'd2,
+    ALU_MIX = 2'd3
+  } alu_op_e;
+
+  typedef struct packed {
+    alu_op_e    op;
+    logic [3:0] a;
+    logic [3:0] b;
+  } lane_cmd_t;
+
+  typedef union packed {
+    lane_cmd_t   cmd;
+    logic [9:0]  raw;
+  } cmd_u;
+
+  function automatic logic [3:0] eval_lane(input lane_cmd_t c);
+    unique case (c.op)
+      ALU_ADD: return c.a + c.b;
+      ALU_SUB: return c.a - c.b;
+      ALU_XOR: return c.a ^ c.b;
+      default: return (c.a & c.b) ^ {c.b[2:0], c.a[3]};
+    endcase
+  endfunction
+endpackage
+
+interface phx_pipe_if #(parameter int LANES = 2, parameter int W = 4);
+  logic [LANES-1:0][W-1:0] data;
+  logic                    valid;
+  modport producer (output data, output valid);
+  modport consumer (input  data, input  valid);
+endinterface
+
+module phx_sv23_stage #(parameter int LANES = 2) (
+  input  logic [LANES-1:0][9:0] raw_in,
+  input  logic                  vld_in,
+  phx_pipe_if.producer          bus_out
+);
+  import phx_sv23_pkg::*;
+  always_comb begin
+    bus_out.valid = vld_in;
+    for (int k = 0; k < LANES; k++) begin
+      cmd_u u;
+      u.raw = raw_in[k];
+      bus_out.data[k] = eval_lane(u.cmd);
+    end
+  end
+endmodule
+
+module top_t19_sv23 (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic        vld_in,
+  input  logic [19:0] flat_cmd,
+  output logic [7:0]  acc_out
+);
+  logic [1:0][9:0] packed_cmds;
+  assign packed_cmds[0] = flat_cmd[9:0];
+  assign packed_cmds[1] = flat_cmd[19:10];
+
+  phx_pipe_if #(.LANES(2), .W(4)) pipe_bus();
+  phx_sv23_stage #(.LANES(2)) u_stg (
+    .raw_in (packed_cmds),
+    .vld_in (vld_in),
+    .bus_out(pipe_bus)
+  );
+
+  logic [1:0][1:0][3:0] mat;
+  always_comb begin
+    mat[0][0] = pipe_bus.data[0];
+    mat[0][1] = pipe_bus.data[1];
+    mat[1][0] = pipe_bus.data[0] ^ pipe_bus.data[1];
+    mat[1][1] = pipe_bus.data[0] + pipe_bus.data[1];
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      acc_out <= 8'h00;
+    end else if (pipe_bus.valid) begin
+      acc_out <= {mat[1][1], mat[1][0]} ^ {acc_out[6:0], acc_out[7]};
+    end
+  end
+endmodule
+EOF
+
+cat > "$TMP_DIR/t19_gold_v05.v" <<'EOF'
+module top_t19_sv23 (
+  input        clk,
+  input        rst_n,
+  input        vld_in,
+  input [19:0] flat_cmd,
+  output reg [7:0] acc_out
+);
+  wire [1:0] op0 = flat_cmd[9:8];
+  wire [3:0] a0  = flat_cmd[7:4];
+  wire [3:0] b0  = flat_cmd[3:0];
+  wire [1:0] op1 = flat_cmd[19:18];
+  wire [3:0] a1  = flat_cmd[17:14];
+  wire [3:0] b1  = flat_cmd[13:10];
+
+  wire [3:0] d0 = (op0 == 2'd0) ? (a0 + b0) :
+                  (op0 == 2'd1) ? (a0 - b0) :
+                  (op0 == 2'd2) ? (a0 ^ b0) :
+                                  ((a0 & b0) ^ {b0[2:0], a0[3]});
+  wire [3:0] d1 = (op1 == 2'd0) ? (a1 + b1) :
+                  (op1 == 2'd1) ? (a1 - b1) :
+                  (op1 == 2'd2) ? (a1 ^ b1) :
+                                  ((a1 & b1) ^ {b1[2:0], a1[3]});
+  wire [3:0] m10 = d0 ^ d1;
+  wire [3:0] m11 = d0 + d1;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) acc_out <= 8'h00;
+    else if (vld_in) acc_out <= {m11, m10} ^ {acc_out[6:0], acc_out[7]};
+  end
+endmodule
+EOF
+
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_slang --top top_t19_sv23 $TMP_DIR/t19_sv23.sv;
+  hierarchy -check -top top_t19_sv23;
+  proc; flatten; opt;
+  techmap; opt -fast;
+  dfflibmap -liberty $TINY_LIB;
+  phoenix_cut_map -liberty $TINY_LIB -lut_k 4 -target area -recovery_iters 2 -report_json $TMP_DIR/t19_cm.json;
+  opt_clean -purge;
+  write_verilog -noattr $TMP_DIR/t19_mapped.v;
+"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t19_gold_v05.v;
+  hierarchy -check -top top_t19_sv23; proc; flatten; opt_clean; async2sync;
+  design -stash gold_d;
+  read_verilog $TINY_CELLS $TMP_DIR/t19_mapped.v;
+  hierarchy -check -top top_t19_sv23; proc; flatten; opt_clean; async2sync;
+  rename top_t19_sv23 gate;
+  design -copy-from gold_d -as gold top_t19_sv23;
+  equiv_make gold gate equiv;
+  hierarchy -top equiv;
+  equiv_simple;
+  equiv_induct;
+  equiv_status -assert;
+"
+python3 - "$TMP_DIR/t19_cm.json" <<'PY'
+import json, sys
+cm = json.load(open(sys.argv[1]))
+assert cm["schema"] == "phoenix.yosys.cut_map.v1" and cm["mapped_stdcells"] > 0, cm
+print("  T19 PASS:", {"frontend": "read_slang", "std": "IEEE-1800-2023", "mapped_stdcells": cm["mapped_stdcells"], "area_um2": round(cm["total_area_um2"], 2), "equiv_induct": "PASS"})
+PY
+
+echo "[T20] Hardened M1 CAS-01..12 & MAP-01..12 (KAT selftest, zero-inspect disabled mode, path/symlink safety, timestamp-invariance, fault-injection, competing flock writers, mapper-skip counter, yosys-asic-change-v1)..."
+# 20.1: CAS-01 & CAS-02 NIST SHA-256 KAT + streaming + 1MB + CanonicalKeyEncoder ambiguity selftest
+"$YOSYS_BIN" -q -p "phoenix_cas_audit -selftest -report_json $TMP_DIR/t20_kat.json"
+
+# 20.2: CAS-10 disabled-mode zero-inspection proof (-disable_cache must NOT touch or stat cache_dir)
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TINY_LIB -disable_cache -cache_dir $TMP_DIR/nonexistent_never_created -stats_json $TMP_DIR/t20_disabled.json;
+"
+test ! -e "$TMP_DIR/nonexistent_never_created"
+
+# 20.3: CAS-06 safe path handling: reject '..' traversal, symlinked cache_dir, and world-writable 0777 cache_dir (rebuilds safely)
+mkdir -p "$TMP_DIR/t20_real_target" "$TMP_DIR/t20_world_writable"
+ln -s "$TMP_DIR/t20_real_target" "$TMP_DIR/t20_symlink_cache"
+chmod 0777 "$TMP_DIR/t20_world_writable"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_real_target/../t20_real_target -stats_json $TMP_DIR/t20_trav.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_symlink_cache -stats_json $TMP_DIR/t20_sym.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_world_writable -stats_json $TMP_DIR/t20_ww.json;
+"
+chmod 0700 "$TMP_DIR/t20_world_writable"
+
+# 20.4: Cold populate + Warm hit with MAP-06 deterministic -assert_zero_mapper_execs + SDC digest
+cat > "$TMP_DIR/t20.sdc" <<'EOF'
+create_clock -name clk -period 2.50 [get_ports clk]
+set_input_delay 0.25 -clock clk [all_inputs]
+set_output_delay 0.25 -clock clk [all_outputs]
+EOF
+cp "$TINY_LIB" "$TMP_DIR/t20_lib.lib"
+mkdir -p "$TMP_DIR/t20_cache"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -stats_json $TMP_DIR/t20_cold.json -change_manifest $TMP_DIR/t20_manifest_a.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -assert_zero_mapper_execs -stats_json $TMP_DIR/t20_warm.json;
+"
+
+# 20.5: CAS-11 read-only cache operation (chmod 0555): warm hit still succeeds with 0 mapper executions!
+chmod 0555 "$TMP_DIR/t20_cache"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -read_only -assert_zero_mapper_execs -stats_json $TMP_DIR/t20_ro_hit.json;
+"
+chmod 0700 "$TMP_DIR/t20_cache"
+
+# 20.6: CAS-03 / MAP-07 / VAL-10 timestamp invariance:
+#  (a) Touch Liberty mtime (+3600s) with identical content -> MUST still HIT 8/8 (0 mapper execs)
+python3 - "$TMP_DIR/t20_lib.lib" <<'PY'
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+os.utime(p, ns=(st.st_atime_ns + 3600_000_000_000, st.st_mtime_ns + 3600_000_000_000))
+PY
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -assert_zero_mapper_execs -stats_json $TMP_DIR/t20_mtime_hit.json;
+"
+#  (b) Mutate Liberty content while restoring EXACT nanosecond st_mtime_ns -> MUST MISS 8/8!
+python3 - "$TMP_DIR/t20_lib.lib" "$TMP_DIR/t20_lib_mut.lib" <<'PY'
+import os, pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+st = os.stat(src)
+txt = src.read_text().replace("area : 1.00;", "area : 1.37;", 1)
+dst.write_text(txt)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+assert os.stat(dst).st_mtime_ns == st.st_mtime_ns
+PY
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib_mut.lib;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib_mut.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -stats_json $TMP_DIR/t20_libmut_miss.json;
+"
+
+# 20.7: CAS-04/05/08/09 & MAP-08/09 fault-injection & rejection modes
+mkdir -p "$TMP_DIR/t20_fi_cache"
+for fi_mode in abort_before_il abort_before_manifest truncate_il corrupt_manifest enospc; do
+  rm -rf "$TMP_DIR/t20_fi_cache" && mkdir -p "$TMP_DIR/t20_fi_cache"
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TINY_LIB;
+    read_verilog $TMP_DIR/t1.v;
+    hierarchy -check -top top_t1; proc;
+    phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_fi_cache -fault_inject $fi_mode -stats_json $TMP_DIR/t20_fi_${fi_mode}_1.json;
+  "
+  # Subsequent clean reader must NEVER get a partial/corrupt hit; it must cleanly miss/reject and rebuild!
+  "$YOSYS_BIN" -q -p "
+    read_liberty -lib $TINY_LIB;
+    read_verilog $TMP_DIR/t1.v;
+    hierarchy -check -top top_t1; proc;
+    phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_fi_cache -stats_json $TMP_DIR/t20_fi_${fi_mode}_2.json;
+  "
+done
+# Verify mapper_fail publishes ZERO entries and writes separate diagnostic
+rm -rf "$TMP_DIR/t20_fail_cache" && mkdir -p "$TMP_DIR/t20_fail_cache"
+if "$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -cache_dir $TMP_DIR/t20_fail_cache -fault_inject mapper_fail;
+" >/dev/null 2>&1; then
+  echo "FAIL: -fault_inject mapper_fail unexpectedly succeeded!"
+  exit 1
+fi
+# MAP-08: Undeclared side-effecting ABC script must bypass cache visibly
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_fi_cache -abc_script \"+strash; source /etc/passwd\" -stats_json $TMP_DIR/t20_bypass_script.json;
+"
+
+# CAS-04: Inject unknown field & incompatible schema version into manifest -> verify REJECT_UNKNOWN_FIELD / REJECT_SCHEMA_VERSION
+rm -rf "$TMP_DIR/t20_schema_cache" && mkdir -p "$TMP_DIR/t20_schema_cache"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_schema_cache -stats_json $TMP_DIR/t20_sc_init.json;
+"
+python3 - "$TMP_DIR/t20_schema_cache" <<'PY'
+import json, pathlib, sys
+cdir = pathlib.Path(sys.argv[1])
+metas = sorted(cdir.glob("*.meta.json"))
+assert len(metas) == 2
+d0 = json.loads(metas[0].read_text())
+d0["schema"] = "phoenix.cas.manifest.v999_incompatible"
+metas[0].write_text(json.dumps(d0))
+d1 = json.loads(metas[1].read_text())
+d1["unknown_future_field"] = 123
+metas[1].write_text(json.dumps(d1))
+PY
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t1.v;
+  hierarchy -check -top top_t1; proc;
+  phoenix_hier_synth -top top_t1 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_schema_cache -stats_json $TMP_DIR/t20_sc_rej.json;
+"
+
+# 20.8: CAS-07 competing concurrent writers with per-key flock (-hold_lock_ms 120)
+rm -rf "$TMP_DIR/t20_race_cache" && mkdir -p "$TMP_DIR/t20_race_cache"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_race_cache -hold_lock_ms 80 -stats_json $TMP_DIR/t20_race_w1.json;
+" &
+PID_W1=$!
+sleep 0.05
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_race_cache -stats_json $TMP_DIR/t20_race_w2.json;
+" &
+PID_W2=$!
+wait "$PID_W1"
+wait "$PID_W2"
+"$YOSYS_BIN" -q -p "phoenix_cas_audit -cache_dir $TMP_DIR/t20_race_cache -report_json $TMP_DIR/t20_race_audit.json"
+
+# 20.9: CAS-11 quota eviction (-max_cache_entries 4) + MAP-11 A->B edit replay with yosys-asic-change-v1 manifest + B formal proof
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/t20_lib.lib;
+  read_verilog $TMP_DIR/t3_edit.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TMP_DIR/t20_lib.lib -sdc $TMP_DIR/t20.sdc -cache_dir $TMP_DIR/t20_cache -prev_state_json $TMP_DIR/t20_cold.json -change_manifest $TMP_DIR/t20_change_b.json -stats_json $TMP_DIR/t20_b_inc.json;
+  flatten; opt_clean;
+  write_verilog -noattr $TMP_DIR/t20_b_mapped.v;
+"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t3_edit.v;
+  hierarchy -check -top top_t3; proc; flatten; opt_clean;
+  design -stash gold_b;
+  read_verilog $TINY_CELLS $TMP_DIR/t20_b_mapped.v;
+  hierarchy -check -top top_t3; proc; flatten; opt_clean;
+  rename top_t3 gate_b;
+  design -copy-from gold_b -as gold_b top_t3;
+  equiv_make gold_b gate_b equiv_b;
+  hierarchy -top equiv_b;
+  equiv_simple;
+  equiv_status -assert;
+"
+# Quota eviction test down to 4 entries
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t3_base.v;
+  hierarchy -check -top top_t3; proc;
+  phoenix_hier_synth -top top_t3 -liberty $TINY_LIB -mapper cut_map -cache_dir $TMP_DIR/t20_race_cache -max_cache_entries 4 -stats_json $TMP_DIR/t20_quota.json;
+"
+
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+td = pathlib.Path(sys.argv[1])
+
+kat = json.loads((td / "t20_kat.json").read_text())
+assert kat["selftest_ok"] is True and kat["selftest"]["all_ok"] is True, kat
+
+dis = json.loads((td / "t20_disabled.json").read_text())
+assert dis["cache_mode"] == "off" and dis["cache_fs_inspections"] == 0 and dis["bypasses"] == 8 and dis["mapper_executions"] == 8, dis
+
+trav = json.loads((td / "t20_trav.json").read_text())
+sym = json.loads((td / "t20_sym.json").read_text())
+ww = json.loads((td / "t20_ww.json").read_text())
+assert trav["rejections"] == 2 and trav["modules"][0]["reason"] == "REJECT_PATH_TRAVERSAL", trav
+assert sym["rejections"] == 2 and sym["modules"][0]["reason"] == "REJECT_SYMLINK_UNTRUSTED", sym
+assert ww["rejections"] == 2 and ww["modules"][0]["reason"] == "REJECT_WORLD_WRITABLE", ww
+
+cold = json.loads((td / "t20_cold.json").read_text())
+warm = json.loads((td / "t20_warm.json").read_text())
+ro_hit = json.loads((td / "t20_ro_hit.json").read_text())
+mt_hit = json.loads((td / "t20_mtime_hit.json").read_text())
+lm_miss = json.loads((td / "t20_libmut_miss.json").read_text())
+assert cold["misses"] == 8 and cold["mapper_executions"] == 8, cold
+assert warm["hits"] == 8 and warm["mapper_executions"] == 0 and warm["mapper_skipped"] == 8, warm
+assert ro_hit["hits"] == 8 and ro_hit["mapper_executions"] == 0, ro_hit
+assert mt_hit["hits"] == 8 and mt_hit["mapper_executions"] == 0, mt_hit
+assert lm_miss["misses"] == 8 and lm_miss["mapper_executions"] == 8, lm_miss
+
+for fi in ("abort_before_il", "abort_before_manifest", "truncate_il", "corrupt_manifest", "enospc"):
+    r2 = json.loads((td / f"t20_fi_{fi}_2.json").read_text())
+    assert r2["hits"] == 0 and r2["misses"] == 2 and r2["mapper_executions"] == 2, (fi, r2)
+
+fail_files = list((td / "t20_fail_cache").glob("*.il")) + list((td / "t20_fail_cache").glob("*.meta.json"))
+diag_files = list((td / "t20_fail_cache" / "diagnostics").glob("*.fail.json"))
+assert len(fail_files) == 0 and len(diag_files) == 1, (fail_files, diag_files)
+
+byp = json.loads((td / "t20_bypass_script.json").read_text())
+assert byp["bypasses"] == 2 and byp["modules"][0]["reason"] == "BYPASS_UNDECLARED_SCRIPT_SIDE_EFFECT", byp
+
+sc_rej = json.loads((td / "t20_sc_rej.json").read_text())
+reasons = {m["reason"] for m in sc_rej["modules"]}
+assert sc_rej["rejections"] == 2 and reasons == {"REJECT_SCHEMA_VERSION", "REJECT_UNKNOWN_FIELD"}, sc_rej
+
+ra = json.loads((td / "t20_race_audit.json").read_text())
+w1 = json.loads((td / "t20_race_w1.json").read_text())
+w2 = json.loads((td / "t20_race_w2.json").read_text())
+assert ra["corrupt"] == 0 and ra["valid"] == 8, ra
+total_race_hits = w1["hits"] + w2["hits"]
+assert total_race_hits >= 1, (w1, w2)
+
+b_inc = json.loads((td / "t20_b_inc.json").read_text())
+chg = json.loads((td / "t20_change_b.json").read_text())
+assert chg["schema"] == "yosys-asic-change-v1" and chg["mode"] == "incremental_exact", chg
+assert len(chg["reused_compilation_units"]) == 7 and chg["rebuilt_compilation_units"] == ["leaf_0"], chg
+assert chg["reuse_eligibility"]["physical_eco_enabled"] is False, chg
+assert b_inc["hits"] == 7 and b_inc["misses"] == 1 and b_inc["mapper_executions"] == 1 and b_inc["mapper_skipped"] == 7, b_inc
+
+quo = json.loads((td / "t20_quota.json").read_text())
+assert quo["storage_entries"] == 4 and quo["evicted_entries"] == 4, quo
+
+print("  T20 PASS:", {
+    "kat": "PASS",
+    "disabled_fs_inspections": dis["cache_fs_inspections"],
+    "warm_mapper_execs": warm["mapper_executions"],
+    "lib_timestamp_invariant": True,
+    "fault_modes_recovered": 7,
+    "race_hits": total_race_hits,
+    "b_inc_hits": f"{b_inc['hits']}/8",
+    "quota_entries": quo["storage_entries"],
+    "change_manifest": chg["schema"],
+})
+PY
+
+echo "ALL 21/21 PHOENIX YOSYS-DEV TESTS (T0-T20) PASSED"

@@ -1,0 +1,70 @@
+{
+  "baseline_stock_yosys": {
+    "abc_binary_sha256": "e8a0831d81e7801474bb202032ca6587f8c433b49b59d1f086ec3113a794b7d9",
+    "abc_gitlink_commit": "a51bf4a7bb38ce06ea3a544b1463b40832213917",
+    "binary_path": "/tmp/yosys_stock_435977e97/build/yosys",
+    "binary_sha256": "c36409de8845ccee7ce631eafe165745b4766265c83c43d7d8ecb8664dfd4aff",
+    "cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DYOSYS_WITHOUT_SLANG=OFF -DYOSYS_WITHOUT_ABC=OFF",
+    "slang_gitlink_commit": "e222e7dc0250231312f14c37d47404a49df00fe2",
+    "sv_elab_gitlink_commit": "b6e440d6a2586b93c2a43da676c207c8c2a15778",
+    "version_banner": "Yosys 0.68+195 (git sha1 435977e97, Release, GNU /usr/bin/c++ 13.3.0) [/home/antigravity/phoenix-hacking/yosys-dev at HEAD]",
+    "yosys_commit": "435977e97008578a4532da60e70f75b5e88d076d",
+    "yosys_tree": "619f1ede8b8fb31305838ed2593f0d06058f2c67"
+  },
+  "compiler_toolchain": {
+    "cmake_version": "cmake version 3.28.3",
+    "cxx_compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "ninja_version": "1.11.1",
+    "python_version": "3.12.16"
+  },
+  "eda_physical_toolchain": {
+    "klayout_cli_binary_sha256": "32441e21747f7718500e6c36c028229f6f1ce2ffcfe5b11acf03305047639ee3",
+    "klayout_cli_version": "KLayout 0.28.16",
+    "klayout_python_version": "0.30.14",
+    "librelane_module_path": "/opt/pyenv/versions/3.12.16/lib/python3.12/site-packages/librelane",
+    "librelane_version": "3.1.1",
+    "openroad_binary_sha256": "f0085265dd4481ae13852335ee94afa18e7c43274a84b6a6719685a85a85bb8e",
+    "openroad_version": "v2.0-17598-ga008522d8",
+    "opensta_binary_sha256": "332c81fb3bf6e7126ed5016a88d01002cfa0067625d63299360c981c025f4075",
+    "opensta_version": "2.6.0"
+  },
+  "host_environment": {
+    "cpu_arch": "x86_64",
+    "cpu_cores": 4,
+    "deterministic_threads_cap": 4,
+    "os_platform": "Linux-6.18.65-x86_64-with-glibc2.39"
+  },
+  "lock_version": "1.0.0",
+  "pdk_and_libraries": {
+    "mock28_drc_deck_sha256": "a223f05e94fd2dd8bb45e8b74575db8cd9d5c839358162a255d663e29454b163",
+    "mock28_stdcell_lef_sha256": "e935889ca7b59cfd9dbd253aa3f5968d648939e0449af5bd05c8949b13632995",
+    "mock28_stdcell_verilog_sha256": "86848ceb2a555211427edaa781e9b244cc13fc7d4d818b6fa20990de3dfda266",
+    "mock28_tech_lef_sha256": "d3c6d722055fe21fba152159be7ca678f7e79f788e599550badc9ca9020d7207",
+    "mock28_tt_lib_gz_sha256": "e97dd66e69e932597d0bbac5540a10de9d9084a318df0394c1c3c57663f8f609",
+    "mock28_tt_lib_plain_sha256": "4a5e818008eb7fa14aa006eb7c44b7b700bdc8415113655e81e04455da4389bc",
+    "mock3_tt_lib_gz_sha256": "0802f51f4bff7951964cbc5d3cccc2e208f92ce087e81ac070a5a2ca9fae97a1",
+    "tiny_asic_m0_cells_v_sha256": "2da3e2d1a666ca13064ede8422352c47875f32123c72cdae120404f2fd9c4bf4",
+    "tiny_asic_m0_lib_sha256": "f74b0a21cdef990da42b4816acc137f351c1de5857d20f35b1ce77588b7b58ed"
+  },
+  "phoenix_fork_yosys": {
+    "abc_binary_sha256": "fecd8bfdd815a10c39eaf24105ef7df23684602d96e3da10e5ed830408712e5c",
+    "base_Recording_commit": "c47c00f8a95d1aa6b46964c88c7bbdff6160d6a7",
+    "base_tree": "05733eac3e26cceb86b2d9882ae6ec135c106334",
+    "binary_path": "/home/antigravity/phoenix-hacking/yosys-dev/build/yosys",
+    "binary_sha256": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+    "cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DYOSYS_WITHOUT_SLANG=OFF -DYOSYS_WITHOUT_ABC=OFF -UYOSYS_ABC_EXECUTABLE",
+    "cxx_standard": "c++20",
+    "version_banner": "Yosys 0.72+ (git sha1 c47c00f8a-dirty, Release, GNU /usr/bin/c++ 13.3.0) [github.com/phoenix-hacking/yosys-dev at main]"
+  },
+  "schema": "phoenix.asic.toolchain_lock.v1",
+  "submodules": {
+    "abc_commit": "87a6f1a1462d9aea58216913bf98e21c67b91949",
+    "boost_regex_commit": "2b3ac0834f31086c6e3c0e0ceb8516e427d5c39d",
+    "cxxopts_commit": "4bf61f08697b110d9e3991864650a405b3dd515d",
+    "fmt_commit": "a00f82c6b66dcae15503ba19c1598b2733057dea",
+    "slang_commit": "42710c788ce76cd08ce2080773e0b8286c428a05",
+    "sv_elab_commit": "3f267e5e86bf843369d298fb36d8e35e671aa83b",
+    "symfpu_commit": "5d5e50867437fe5cabd6ab5aad3b3808ec86701f",
+    "tomlplusplus_commit": "a43ad3787293f4a46b1d70c0924b5a25d10e79fc"
+  }
+}

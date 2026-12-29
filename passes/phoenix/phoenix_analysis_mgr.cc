@@ -6,16 +6,22 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/celltypes.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <queue>
 #include <sstream>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 YOSYS_NAMESPACE_BEGIN
 
@@ -204,6 +210,161 @@ std::string sha256_file_hex(const std::string &path) {
 	return h.finish();
 }
 
+CanonicalKeyEncoder::CanonicalKeyEncoder(const std::string &domain, const std::string &schema_version) {
+	buf_.reserve(512);
+	buf_.append("PHXCAS1\0", 8);
+	put_u64_be(static_cast<uint64_t>(domain.size()));
+	buf_.append(domain);
+	put_u64_be(static_cast<uint64_t>(schema_version.size()));
+	buf_.append(schema_version);
+}
+
+void CanonicalKeyEncoder::put_u16_be(uint16_t v) {
+	char b[2] = {
+		static_cast<char>((v >> 8) & 0xffu),
+		static_cast<char>(v & 0xffu),
+	};
+	buf_.append(b, 2);
+}
+
+void CanonicalKeyEncoder::put_u64_be(uint64_t v) {
+	char b[8];
+	for (int i = 7; i >= 0; --i)
+		b[7 - i] = static_cast<char>((v >> (i * 8)) & 0xffu);
+	buf_.append(b, 8);
+}
+
+void CanonicalKeyEncoder::add_field(const std::string &tag, const std::string &value) {
+	buf_.push_back(0x01);
+	put_u16_be(static_cast<uint16_t>(tag.size()));
+	buf_.append(tag);
+	put_u64_be(static_cast<uint64_t>(value.size()));
+	buf_.append(value);
+}
+
+void CanonicalKeyEncoder::add_u64(const std::string &tag, uint64_t value) {
+	buf_.push_back(0x02);
+	put_u16_be(static_cast<uint16_t>(tag.size()));
+	buf_.append(tag);
+	put_u64_be(value);
+}
+
+void CanonicalKeyEncoder::add_list(const std::string &tag, const std::vector<std::string> &items) {
+	buf_.push_back(0x03);
+	put_u16_be(static_cast<uint16_t>(tag.size()));
+	buf_.append(tag);
+	put_u64_be(static_cast<uint64_t>(items.size()));
+	for (const auto &it : items) {
+		put_u64_be(static_cast<uint64_t>(it.size()));
+		buf_.append(it);
+	}
+}
+
+std::string CanonicalKeyEncoder::digest_hex() const {
+	return sha256_hex(buf_);
+}
+
+bool sha256_kat_selftest(std::string *detail_json) {
+	bool ok = true;
+	// 1. NIST FIPS 180-4 empty input
+	const std::string h_empty = sha256_hex("");
+	const bool kat_empty = (h_empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+	// 2. NIST FIPS 180-4 "abc"
+	const std::string h_abc = sha256_hex("abc");
+	const bool kat_abc = (h_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+	// 3. NIST FIPS 180-4 448-bit two-block message
+	const std::string msg_448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+	const std::string h_448 = sha256_hex(msg_448);
+	const bool kat_448 = (h_448 == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+	// 4. Streaming multi-chunk vs single-buffer parity + NIST 1,000,000 'a' large-input vector
+	Sha256 stream_h;
+	std::string chunk_a(1000, 'a');
+	for (int i = 0; i < 1000; ++i)
+		stream_h.update(reinterpret_cast<const uint8_t*>(chunk_a.data()), chunk_a.size());
+	const std::string h_1m_stream = stream_h.finish();
+	const std::string h_1m_mono = sha256_hex(std::string(1000000, 'a'));
+	const bool kat_1m = (h_1m_stream == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") &&
+	                    (h_1m_stream == h_1m_mono);
+
+	// 5. CAS-02 CanonicalKeyEncoder concatenation ambiguity & domain/schema/field mutation tests
+	CanonicalKeyEncoder e1("phoenix.cas.key.v1", "phoenix.cas.manifest.v1");
+	e1.add_field("f1", "ab");
+	e1.add_field("f2", "c");
+	CanonicalKeyEncoder e2("phoenix.cas.key.v1", "phoenix.cas.manifest.v1");
+	e2.add_field("f1", "a");
+	e2.add_field("f2", "bc");
+	const bool no_concat_collision = (e1.digest_hex() != e2.digest_hex());
+
+	CanonicalKeyEncoder l1("phoenix.cas.key.v1", "phoenix.cas.manifest.v1");
+	l1.add_list("du", {"CELL_A,CELL_B"});
+	CanonicalKeyEncoder l2("phoenix.cas.key.v1", "phoenix.cas.manifest.v1");
+	l2.add_list("du", {"CELL_A", "CELL_B"});
+	const bool no_list_collision = (l1.digest_hex() != l2.digest_hex());
+
+	CanonicalKeyEncoder d_alt("phoenix.cas.key.v1", "phoenix.cas.manifest.v2");
+	d_alt.add_field("f1", "ab");
+	d_alt.add_field("f2", "c");
+	const bool schema_separation = (e1.digest_hex() != d_alt.digest_hex());
+
+	ok = kat_empty && kat_abc && kat_448 && kat_1m && no_concat_collision && no_list_collision && schema_separation;
+	if (detail_json) {
+		std::ostringstream oss;
+		oss << "{"
+		    << "\"kat_empty\":" << (kat_empty ? "true" : "false") << ","
+		    << "\"kat_abc\":" << (kat_abc ? "true" : "false") << ","
+		    << "\"kat_448bit\":" << (kat_448 ? "true" : "false") << ","
+		    << "\"kat_1m_streaming\":" << (kat_1m ? "true" : "false") << ","
+		    << "\"no_concat_collision\":" << (no_concat_collision ? "true" : "false") << ","
+		    << "\"no_list_collision\":" << (no_list_collision ? "true" : "false") << ","
+		    << "\"schema_separation\":" << (schema_separation ? "true" : "false") << ","
+		    << "\"all_ok\":" << (ok ? "true" : "false")
+		    << "}";
+		*detail_json = oss.str();
+	}
+	return ok;
+}
+
+std::string producer_binary_sha256() {
+	static std::string cached = []() -> std::string {
+#ifndef _WIN32
+		std::string h = sha256_file_hex("/proc/self/exe");
+		if (!h.empty()) return h;
+#endif
+		return sha256_hex(std::string("yosys-producer:") + yosys_version_str);
+	}();
+	return cached;
+}
+
+std::string abc_binary_sha256(const std::string &override_exe) {
+	namespace fs = std::filesystem;
+	if (!override_exe.empty()) {
+		std::string h = sha256_file_hex(override_exe);
+		return h.empty() ? sha256_hex("abc-override:" + override_exe) : h;
+	}
+	static std::string cached_default = []() -> std::string {
+		const char *env_abc = std::getenv("YOSYS_ABC_EXECUTABLE");
+		if (env_abc && env_abc[0] != '\0') {
+			std::string h = sha256_file_hex(env_abc);
+			if (!h.empty()) return h;
+		}
+#ifndef _WIN32
+		char self_buf[4096];
+		ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1);
+		if (n > 0) {
+			self_buf[n] = '\0';
+			fs::path sibling = fs::path(self_buf).parent_path() / "yosys-abc";
+			std::error_code ec;
+			if (fs::is_regular_file(sibling, ec)) {
+				std::string h = sha256_file_hex(sibling.string());
+				if (!h.empty()) return h;
+			}
+		}
+#endif
+		return producer_binary_sha256();
+	}();
+	return cached_default;
+}
+
 uint64_t fnv1a64(const std::string &data) {
 	uint64_t h = 14695981039346656037ULL;
 	for (unsigned char c : data) {
@@ -373,14 +534,23 @@ ModuleAnalysisSummary compute_module_analysis(RTLIL::Module *mod, uint64_t rev,
 	std::ostringstream canonical;
 	std::ostringstream boundary;
 	canonical << "MOD:" << mod->name.str() << ";";
+	if (RTLIL::IdString ms_id = mod->twines().find("\\phoenix_abc_script"); ms_id != RTLIL::IdString::Null) {
+		if (auto mscript = export_attribute(mod, ms_id))
+			canonical << "MSCRIPT:" << mscript->decode_string() << ";";
+	}
 	for (auto *w : ordered_wires) {
 		const std::string &lbl = wire_label.at(w);
-		canonical << "W:" << lbl << ":" << w->width << ":" << w->start_offset
-		          << ":" << int(w->port_input) << int(w->port_output) << ":" << w->port_id << ";";
+		canonical << "W:" << lbl << ":" << w->width << ":" << w->start_offset << ":" << int(w->upto)
+		          << ":" << int(w->port_input) << int(w->port_output) << ":" << w->port_id;
+		if (auto winit = export_attribute(w, ID::init))
+			canonical << ":INIT=" << winit->as_string();
+		if (auto wkeep = export_attribute(w, ID::keep))
+			canonical << ":KEEP=" << wkeep->as_string();
+		canonical << ";";
 		if (w->port_input || w->port_output) {
 			++s.num_ports;
-			boundary << "P:" << lbl << ":" << w->width << ":"
-			         << int(w->port_input) << int(w->port_output) << ";";
+			boundary << "P:" << lbl << ":" << w->width << ":" << w->start_offset << ":" << int(w->upto) << ":"
+			         << int(w->port_input) << int(w->port_output) << ":" << w->port_id << ";";
 		}
 	}
 
@@ -612,7 +782,10 @@ struct PhoenixAnalysisPass : public Pass {
 			} else if (args[argidx] == "-threads" && argidx + 1 < args.size()) {
 				threads = std::max(1, std::atoi(args[++argidx].c_str()));
 			} else if (args[argidx] == "-json" && argidx + 1 < args.size()) {
-				json_out = args[++argidx];
+				std::string s = args[++argidx];
+				if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
+					s = s.substr(1, s.size() - 2);
+				json_out = s;
 			} else {
 				break;
 			}

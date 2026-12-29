@@ -1,0 +1,651 @@
+{
+  "schema": "phoenix.asic.m0_m1_acceptance_summary.v1",
+  "generated_utc": "2026-12-29T04:11:53Z",
+  "suite_wall_s": 548.94,
+  "accepted_core_tasks": 60,
+  "accepted_milestones": [
+    "M0",
+    "M1"
+  ],
+  "accepted_workstreams": [
+    "BAS",
+    "VAL",
+    "OLN",
+    "CAS",
+    "MAP"
+  ],
+  "fork_head_commit": "c47c00f8a95d1aa6b46964c88c7bbdff6160d6a7",
+  "fork_head_tree": "05733eac3e26cceb86b2d9882ae6ec135c106334",
+  "toolchain_lock_path": "docs/asic-roadmap/locks/toolchain_lock_v1.json",
+  "toolchain_lock_sha256": "33209acd3cb571375e78224ef52a86e155b3185372ca9095bdf44bbbff26d4dd",
+  "stock_yosys_sha256": "c36409de8845ccee7ce631eafe165745b4766265c83c43d7d8ecb8664dfd4aff",
+  "fork_yosys_sha256": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+  "bas": {
+    "source_anchors_audited": 8,
+    "upstream_regression": {
+      "stock": {
+        "pass": 6,
+        "fail": 0,
+        "cases": [
+          {
+            "test": "tests/techmap/dfflibmap_noninv.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 18.2,
+            "peak_rss_kb": 2820
+          },
+          {
+            "test": "tests/techmap/wireinit.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 28.76,
+            "peak_rss_kb": 18608
+          },
+          {
+            "test": "tests/opt/opt_expr.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 172.19,
+            "peak_rss_kb": 21224
+          },
+          {
+            "test": "tests/opt/opt_balance_tree.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 625.23,
+            "peak_rss_kb": 23084
+          },
+          {
+            "test": "tests/sat/expose_dff.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 34.86,
+            "peak_rss_kb": 20536
+          },
+          {
+            "test": "tests/sat/counters.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 79.81,
+            "peak_rss_kb": 24584
+          }
+        ]
+      },
+      "fork": {
+        "pass": 6,
+        "fail": 0,
+        "cases": [
+          {
+            "test": "tests/techmap/dfflibmap_noninv.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 23.29,
+            "peak_rss_kb": 17656
+          },
+          {
+            "test": "tests/techmap/wireinit.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 26.48,
+            "peak_rss_kb": 16176
+          },
+          {
+            "test": "tests/opt/opt_expr.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 179.67,
+            "peak_rss_kb": 23020
+          },
+          {
+            "test": "tests/opt/opt_balance_tree.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 661.51,
+            "peak_rss_kb": 25672
+          },
+          {
+            "test": "tests/sat/expose_dff.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 33.27,
+            "peak_rss_kb": 22856
+          },
+          {
+            "test": "tests/sat/counters.ys",
+            "passed": true,
+            "returncode": 0,
+            "wall_ms": 83.39,
+            "peak_rss_kb": 25484
+          }
+        ]
+      }
+    },
+    "tiny_asic_m0_proof": {
+      "classification": "PASS_PROVED",
+      "proved": true,
+      "wall_ms": 66.541,
+      "peak_rss_kb": 26244,
+      "detail": "equiv_simple + equiv_induct + equiv_status -assert PASS"
+    },
+    "timeout_killpg_verified": true,
+    "concurrent_rss_peak_kb": 49144,
+    "n5_clean_trials": {
+      "stock_clean": {
+        "wall_ms": {
+          "n": 5,
+          "mean": 2775.228,
+          "stdev": 133.891,
+          "cv_pct": 4.82,
+          "median": 2794.493,
+          "min": 2585.182,
+          "max": 2938.139
+        },
+        "peak_rss_kb": {
+          "n": 5,
+          "mean": 149130.4,
+          "stdev": 23247.474,
+          "cv_pct": 15.59,
+          "median": 132352.0,
+          "min": 131884.0,
+          "max": 174656.0
+        },
+        "stage_breakdown_trial0_ms": {
+          "abc_techmap": 1867.155,
+          "coarse_opt_techmap": 1082.895,
+          "dfflibmap": 763.756,
+          "elaborate_read": 425.484
+        }
+      },
+      "fork_clean": {
+        "wall_ms": {
+          "n": 5,
+          "mean": 1498.669,
+          "stdev": 226.754,
+          "cv_pct": 15.13,
+          "median": 1564.739,
+          "min": 1103.275,
+          "max": 1676.858
+        },
+        "peak_rss_kb": {
+          "n": 5,
+          "mean": 237941.6,
+          "stdev": 1022.509,
+          "cv_pct": 0.43,
+          "median": 237932.0,
+          "min": 236780.0,
+          "max": 239068.0
+        },
+        "stage_breakdown_trial0_ms": {
+          "abc_techmap": 877.954,
+          "coarse_opt_techmap": 641.998,
+          "dfflibmap": 371.807,
+          "elaborate_read": 210.722
+        }
+      }
+    },
+    "top3_synthesis_bottlenecks_ms": [
+      [
+        "abc_techmap",
+        877.954
+      ],
+      [
+        "coarse_opt_techmap",
+        641.998
+      ],
+      [
+        "dfflibmap",
+        371.807
+      ]
+    ]
+  },
+  "val": {
+    "lanes": {
+      "B_stock_clean": {
+        "proof_vs_B": {
+          "classification": "PASS_PROVED",
+          "proved": true,
+          "wall_ms": 16633.64,
+          "peak_rss_kb": 71252,
+          "detail": "equiv_simple + equiv_induct + equiv_status -assert PASS"
+        },
+        "rejected_vs_stale_A": "FAIL_COUNTEREXAMPLE",
+        "netlist_sha256": "3ca0805f086cc38420ff8f6ff36c96f9a3adcfb85962b41bdd06ffb3165facd1"
+      },
+      "B_fork_clean": {
+        "proof_vs_B": {
+          "classification": "PASS_PROVED",
+          "proved": true,
+          "wall_ms": 8858.009,
+          "peak_rss_kb": 71320,
+          "detail": "equiv_simple + equiv_induct + equiv_status -assert PASS"
+        },
+        "rejected_vs_stale_A": "FAIL_COUNTEREXAMPLE",
+        "netlist_sha256": "6e792e489c5b3cf9af9a206daabc0932d1296cccd70a4ac43a827cef563e5d85"
+      },
+      "B_fork_incremental": {
+        "proof_vs_B": {
+          "classification": "PASS_PROVED",
+          "proved": true,
+          "wall_ms": 8480.015,
+          "peak_rss_kb": 70476,
+          "detail": "equiv_simple + equiv_induct + equiv_status -assert PASS"
+        },
+        "rejected_vs_stale_A": "FAIL_COUNTEREXAMPLE",
+        "netlist_sha256": "6e792e489c5b3cf9af9a206daabc0932d1296cccd70a4ac43a827cef563e5d85"
+      }
+    },
+    "anti_vacuity_empty_blackbox": "FAIL_VACUOUS_BLACKBOX",
+    "seeded_faults_5_of_5_rejected": {
+      "const_flip": {
+        "mutated_report": {
+          "schema": "phoenix.yosys.mutate_fault.v1",
+          "kind": "const_flip",
+          "mutated": true,
+          "detail": "flipped constant bit on cell $flatten\\u_fifo.$procmux$65_CMP0"
+        },
+        "oracle": "FAIL_COUNTEREXAMPLE"
+      },
+      "pin_swap": {
+        "mutated_report": {
+          "schema": "phoenix.yosys.mutate_fault.v1",
+          "kind": "pin_swap",
+          "mutated": true,
+          "detail": "swapped A/B pins on $mux"
+        },
+        "oracle": "FAIL_COUNTEREXAMPLE"
+      },
+      "width_trunc": {
+        "mutated_report": {
+          "schema": "phoenix.yosys.mutate_fault.v1",
+          "kind": "width_trunc",
+          "mutated": true,
+          "detail": "truncated MSB of output \\result_bus"
+        },
+        "oracle": "FAIL_COUNTEREXAMPLE"
+      },
+      "rst_invert": {
+        "mutated_report": {
+          "schema": "phoenix.yosys.mutate_fault.v1",
+          "kind": "rst_invert",
+          "mutated": true,
+          "detail": "inverted select/reset polarity on mux $flatten\\u_fifo.$procmux$68"
+        },
+        "oracle": "FAIL_COUNTEREXAMPLE"
+      },
+      "drop_term": {
+        "mutated_report": {
+          "schema": "phoenix.yosys.mutate_fault.v1",
+          "kind": "drop_term",
+          "mutated": true,
+          "detail": "dropped B term (forced 0) on $sub"
+        },
+        "oracle": "FAIL_COUNTEREXAMPLE"
+      }
+    },
+    "structural_rtl_edits_5_of_5": [
+      {
+        "edit_id": "B_local_fir",
+        "expected_misses": [
+          "\\fir_mac4"
+        ],
+        "measured_misses": [
+          "\\fir_mac4"
+        ],
+        "hits": 5,
+        "misses": 1,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "edit_id": "B_shared_util",
+        "expected_misses": [
+          "\\phx_sat_add8"
+        ],
+        "measured_misses": [
+          "\\phx_sat_add8"
+        ],
+        "hits": 5,
+        "misses": 1,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "edit_id": "B_param_width",
+        "expected_misses": [
+          "\\sync_fifo4"
+        ],
+        "measured_misses": [
+          "\\sync_fifo4"
+        ],
+        "hits": 5,
+        "misses": 1,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "edit_id": "B_mem_init",
+        "expected_misses": [
+          "\\ctrl_fsm"
+        ],
+        "measured_misses": [
+          "\\ctrl_fsm"
+        ],
+        "hits": 5,
+        "misses": 1,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "edit_id": "B_sv_package_read_slang",
+        "expected_misses": [
+          "\\top_sv9"
+        ],
+        "measured_misses": [
+          "\\top_sv9"
+        ],
+        "hits": 1,
+        "misses": 1,
+        "formal_proof": "PASS_PROVED"
+      }
+    ],
+    "non_rtl_invalidation_matrix": {
+      "baseline_warm_hit": {
+        "hits": 6,
+        "misses": 0,
+        "mapper_executions": 0
+      },
+      "liberty_same_mtime_change": {
+        "hits": 0,
+        "misses": 6,
+        "mapper_executions": 6
+      },
+      "abc_script_change": {
+        "hits": 0,
+        "misses": 6,
+        "mapper_executions": 6
+      },
+      "abc_exe_binary_change": {
+        "hits": 0,
+        "misses": 6,
+        "mapper_executions": 6
+      },
+      "dont_use_change": {
+        "hits": 0,
+        "misses": 6,
+        "mapper_executions": 6
+      }
+    },
+    "abca_corrupt_replay": [
+      {
+        "step": "A1",
+        "hits": 0,
+        "misses": 6,
+        "rejections": 0,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "step": "B",
+        "hits": 5,
+        "misses": 1,
+        "rejections": 0,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "step": "C",
+        "hits": 5,
+        "misses": 1,
+        "rejections": 0,
+        "formal_proof": "PASS_PROVED"
+      },
+      {
+        "step": "A2_return",
+        "hits": 5,
+        "misses": 1,
+        "rejections": 1,
+        "formal_proof": "PASS_PROVED"
+      }
+    ]
+  },
+  "oln_librelane_physical": {
+    "A_fork_populate": {
+      "run_tag": "A_fork_populate",
+      "run_dir": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate",
+      "synth_mode": "fork_incremental",
+      "fixed_floorplan": true,
+      "steps_executed": 29,
+      "total_flow_wall_ms": 0.0,
+      "synth_wall_ms": 6865.55,
+      "yosys_binary_sha256_logged_in_step": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+      "mapped_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate/02-phoenix-yosyssynthesis/val_soc_4blk.nl.v",
+      "mapped_netlist_sha256": "67b0831fa8518435c245373469713e1ee8a3807129509e220e9d23db388ad4aa",
+      "post_route_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate/22-openroad-fillinsertion/val_soc_4blk.nl.v",
+      "post_route_netlist_sha256": "ee6e9ba7424dcc923fc6c66a1feccc96b88df0316367df2601925c3269afb104",
+      "klayout_gds_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate/25-klayout-streamout/val_soc_4blk.klayout.gds",
+      "klayout_gds_sha256": "295e335acc23254aa7962ecde4cabaec8d4eed4edffb93b910536588dfd28040",
+      "handoff_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate/02-phoenix-yosyssynthesis/handoff_manifest.json",
+      "change_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/A_fork_populate/02-phoenix-yosyssynthesis/yosys_asic_change_v1.json",
+      "cache_hits": 0,
+      "cache_misses": 6,
+      "mapper_executions": 6,
+      "cache_fs_inspections": 83,
+      "synth_stdcell_count": 727,
+      "synth_stdcell_area_um2": 647.73,
+      "post_route_stdcell_count": 3444,
+      "post_route_stdcell_area_um2": 2431.44,
+      "die_area_um2": 4624.0,
+      "core_area_um2": 3583.44,
+      "utilization_pct": 67.8521,
+      "wirelength_um": 7620.0,
+      "tr_drc_errors": 0,
+      "klayout_drc_errors": 0,
+      "disconnected_pins": 0,
+      "wns_tt_ns": 0.0,
+      "tns_tt_ns": 0.0,
+      "whs_tt_ns": 0.0,
+      "wns_ss_ns": 0.0,
+      "whs_ff_ns": 0.0,
+      "setup_vio_count": 0,
+      "hold_vio_count": 0
+    },
+    "S0_B_stock_clean": {
+      "run_tag": "S0_B_stock_clean",
+      "run_dir": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S0_B_stock_clean",
+      "synth_mode": "stock_clean",
+      "fixed_floorplan": true,
+      "steps_executed": 29,
+      "total_flow_wall_ms": 0.0,
+      "synth_wall_ms": 8888.75,
+      "yosys_binary_sha256_logged_in_step": "c36409de8845ccee7ce631eafe165745b4766265c83c43d7d8ecb8664dfd4aff",
+      "mapped_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S0_B_stock_clean/02-phoenix-yosyssynthesis/val_soc_4blk.nl.v",
+      "mapped_netlist_sha256": "3f42a5c4805bf189fd3bc0f8f2c2e00a5656b21fdf96d86bc8ef34e0b26ce66a",
+      "post_route_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S0_B_stock_clean/22-openroad-fillinsertion/val_soc_4blk.nl.v",
+      "post_route_netlist_sha256": "25ad8ed7031cb56e6a69b3fb99718405853752ced4c93af16bbe4cea173cce88",
+      "klayout_gds_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S0_B_stock_clean/25-klayout-streamout/val_soc_4blk.klayout.gds",
+      "klayout_gds_sha256": "5df07920183fbf6c53f092dc06b872900d45b2c6ebea6655c8ed766a463d6e3e",
+      "handoff_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S0_B_stock_clean/02-phoenix-yosyssynthesis/handoff_manifest.json",
+      "change_manifest_path": null,
+      "cache_hits": 0,
+      "cache_misses": 0,
+      "mapper_executions": null,
+      "cache_fs_inspections": null,
+      "synth_stdcell_count": 681,
+      "synth_stdcell_area_um2": 663.57,
+      "post_route_stdcell_count": 3333,
+      "post_route_stdcell_area_um2": 2396.88,
+      "die_area_um2": 4624.0,
+      "core_area_um2": 3583.44,
+      "utilization_pct": 66.8877,
+      "wirelength_um": 7618.0,
+      "tr_drc_errors": 0,
+      "klayout_drc_errors": 0,
+      "disconnected_pins": 0,
+      "wns_tt_ns": 0.0,
+      "tns_tt_ns": 0.0,
+      "whs_tt_ns": 0.0,
+      "wns_ss_ns": 0.0,
+      "whs_ff_ns": 0.0,
+      "setup_vio_count": 0,
+      "hold_vio_count": 0
+    },
+    "S1_B_fork_clean": {
+      "run_tag": "S1_B_fork_clean",
+      "run_dir": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S1_B_fork_clean",
+      "synth_mode": "fork_clean",
+      "fixed_floorplan": true,
+      "steps_executed": 29,
+      "total_flow_wall_ms": 0.0,
+      "synth_wall_ms": 10885.815,
+      "yosys_binary_sha256_logged_in_step": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+      "mapped_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S1_B_fork_clean/02-phoenix-yosyssynthesis/val_soc_4blk.nl.v",
+      "mapped_netlist_sha256": "36c5130776bd8b34f6d6727ba102268b1c3a8078fa102077ba77cc1eeae41e65",
+      "post_route_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S1_B_fork_clean/22-openroad-fillinsertion/val_soc_4blk.nl.v",
+      "post_route_netlist_sha256": "4f2c163dda2ca8591fdc92e9b0eb9897a22ab703cdb26a5862d20ffe9a3985bb",
+      "klayout_gds_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S1_B_fork_clean/25-klayout-streamout/val_soc_4blk.klayout.gds",
+      "klayout_gds_sha256": "95dbed6b311c2fbeb6cc27721021c197a89b46c7222c66c2826684606d733263",
+      "handoff_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S1_B_fork_clean/02-phoenix-yosyssynthesis/handoff_manifest.json",
+      "change_manifest_path": null,
+      "cache_hits": 0,
+      "cache_misses": 6,
+      "mapper_executions": 6,
+      "cache_fs_inspections": 0,
+      "synth_stdcell_count": 736,
+      "synth_stdcell_area_um2": 657.09,
+      "post_route_stdcell_count": 3418,
+      "post_route_stdcell_area_um2": 2419.92,
+      "die_area_um2": 4624.0,
+      "core_area_um2": 3583.44,
+      "utilization_pct": 67.5306,
+      "wirelength_um": 7663.0,
+      "tr_drc_errors": 0,
+      "klayout_drc_errors": 0,
+      "disconnected_pins": 0,
+      "wns_tt_ns": 0.0,
+      "tns_tt_ns": 0.0,
+      "whs_tt_ns": 0.0,
+      "wns_ss_ns": 0.0,
+      "whs_ff_ns": 0.0,
+      "setup_vio_count": 0,
+      "hold_vio_count": 0
+    },
+    "S2_B_fork_incremental": {
+      "run_tag": "S2_B_fork_incremental",
+      "run_dir": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental",
+      "synth_mode": "fork_incremental",
+      "fixed_floorplan": true,
+      "steps_executed": 29,
+      "total_flow_wall_ms": 0.0,
+      "synth_wall_ms": 5282.378,
+      "yosys_binary_sha256_logged_in_step": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+      "mapped_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental/02-phoenix-yosyssynthesis/val_soc_4blk.nl.v",
+      "mapped_netlist_sha256": "36c5130776bd8b34f6d6727ba102268b1c3a8078fa102077ba77cc1eeae41e65",
+      "post_route_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental/22-openroad-fillinsertion/val_soc_4blk.nl.v",
+      "post_route_netlist_sha256": "4f2c163dda2ca8591fdc92e9b0eb9897a22ab703cdb26a5862d20ffe9a3985bb",
+      "klayout_gds_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental/25-klayout-streamout/val_soc_4blk.klayout.gds",
+      "klayout_gds_sha256": "3d6c4176bace16d42bddfffa9541bcb8a8c1056745308d5f74e849fccddd9462",
+      "handoff_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental/02-phoenix-yosyssynthesis/handoff_manifest.json",
+      "change_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/S2_B_fork_incremental/02-phoenix-yosyssynthesis/yosys_asic_change_v1.json",
+      "cache_hits": 5,
+      "cache_misses": 1,
+      "mapper_executions": 1,
+      "cache_fs_inspections": 63,
+      "synth_stdcell_count": 736,
+      "synth_stdcell_area_um2": 657.09,
+      "post_route_stdcell_count": 3418,
+      "post_route_stdcell_area_um2": 2419.92,
+      "die_area_um2": 4624.0,
+      "core_area_um2": 3583.44,
+      "utilization_pct": 67.5306,
+      "wirelength_um": 7663.0,
+      "tr_drc_errors": 0,
+      "klayout_drc_errors": 0,
+      "disconnected_pins": 0,
+      "wns_tt_ns": 0.0,
+      "tns_tt_ns": 0.0,
+      "whs_tt_ns": 0.0,
+      "wns_ss_ns": 0.0,
+      "whs_ff_ns": 0.0,
+      "setup_vio_count": 0,
+      "hold_vio_count": 0
+    },
+    "OLN09_const_util35": {
+      "run_tag": "OLN09_B_fork_const_util35",
+      "run_dir": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35",
+      "synth_mode": "fork_incremental",
+      "fixed_floorplan": false,
+      "steps_executed": 28,
+      "total_flow_wall_ms": 0.0,
+      "synth_wall_ms": 5621.154,
+      "yosys_binary_sha256_logged_in_step": "4d6382eeb8eddfab1bafcc98fa5bf91fead9a8f4e5178c9d919dfd22cd6408be",
+      "mapped_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35/02-phoenix-yosyssynthesis/val_soc_4blk.nl.v",
+      "mapped_netlist_sha256": "36c5130776bd8b34f6d6727ba102268b1c3a8078fa102077ba77cc1eeae41e65",
+      "post_route_netlist_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35/22-openroad-fillinsertion/val_soc_4blk.nl.v",
+      "post_route_netlist_sha256": "226c6660dc8de2b9a8d69a01bf6b2a94cb61083a0fd75449bd37aab691168611",
+      "klayout_gds_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35/25-klayout-streamout/val_soc_4blk.klayout.gds",
+      "klayout_gds_sha256": "a123a833b463d3d9048d62990f935602fe801eda3a31857ad2be16662dd5d2bb",
+      "handoff_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35/02-phoenix-yosyssynthesis/handoff_manifest.json",
+      "change_manifest_path": "/tmp/yosys_h2_oln/design_val_soc_4blk/runs/OLN09_B_fork_const_util35/02-phoenix-yosyssynthesis/yosys_asic_change_v1.json",
+      "cache_hits": 5,
+      "cache_misses": 1,
+      "mapper_executions": 1,
+      "cache_fs_inspections": 63,
+      "synth_stdcell_count": 736,
+      "synth_stdcell_area_um2": 657.09,
+      "post_route_stdcell_count": 2729,
+      "post_route_stdcell_area_um2": 1746.72,
+      "die_area_um2": 2656.85,
+      "core_area_um2": 2190.24,
+      "utilization_pct": 79.7502,
+      "wirelength_um": 6644.0,
+      "tr_drc_errors": 0,
+      "klayout_drc_errors": 0,
+      "disconnected_pins": 0,
+      "wns_tt_ns": -0.07036660342466065,
+      "tns_tt_ns": -0.23743385707365852,
+      "whs_tt_ns": 0.0,
+      "wns_ss_ns": -0.07036660342466065,
+      "whs_ff_ns": 0.0,
+      "setup_vio_count": 7,
+      "hold_vio_count": 0
+    },
+    "post_synth_and_post_route_formal_proofs": {
+      "S0_stock_clean_post_synth": "PASS_PROVED",
+      "S0_stock_clean_post_route": "PASS_PROVED",
+      "S1_fork_clean_post_synth": "PASS_PROVED",
+      "S1_fork_clean_post_route": "PASS_PROVED",
+      "S2_fork_incremental_post_synth": "PASS_PROVED",
+      "S2_fork_incremental_post_route": "PASS_PROVED"
+    },
+    "state_invalidation": {
+      "unchanged_reusable": true,
+      "netlist_changed_reasons": [
+        "INVALIDATE_MAPPED_NETLIST_CHANGED"
+      ],
+      "sdc_changed_reasons": [
+        "INVALIDATE_AUTHORITATIVE_SDC_CHANGED"
+      ]
+    }
+  },
+  "m1_cas_map_study": {
+    "n_trials": 5,
+    "design": "m1_dsp_cluster8 (8 modules, mock28_stdcell_svt)",
+    "fork_disabled_mean_ms": 4792.58,
+    "fork_cold_store_mean_ms": 5284.928,
+    "fork_warm_hit_mean_ms": 450.703,
+    "fork_1leaf_edit_mean_ms": 1011.698,
+    "cold_cache_overhead_pct": 10.27,
+    "warm_hit_restoration_pct_of_cold": 8.528,
+    "warm_speedup_x": 11.73,
+    "local_1leaf_edit_speedup_x": 5.22,
+    "secondary_backends_map10": {
+      "cut_map": {
+        "cold_ms": 510.949,
+        "warm_ms": 35.138,
+        "warm_mapper_executions": 0,
+        "formal_proof": "PASS_PROVED"
+      },
+      "abc_new": {
+        "cold_ms": 3467.51,
+        "warm_ms": 32.758,
+        "warm_mapper_executions": 0,
+        "formal_proof": "PASS_PROVED"
+      }
+    },
+    "phoenix_t0_t20_regression": "21/21 PASS"
+  }
+}

@@ -11,6 +11,10 @@ yosys_pass(phoenix_asic
 	phoenix_eco_patch.cc
 	phoenix_cut_mapper.cc
 	phoenix_csa_share.cc
+	phoenix_dag_stage.cc
+	phoenix_rev_opt.cc
+	phoenix_cap_mem.cc
+	phoenix_tim_phy.cc
 	REQUIRES
 		libparse
 		libcache

@@ -184,120 +184,120 @@ This is a partial-order graph, not a demand to serialize every task. Capacity/me
 
 **Goal:** reuse more than final mapper jobs. **Dependencies:** CAS/MAP and VAL. **Anchors:** `techlibs/common/synth.cc`, RTLIL I/O, hierarchy/specialization; proposed stage/dependency kernel. **Exit gate:** safe conservative local-edit reuse under an explicit partition recipe.
 
-- [ ] DAG-01 — Define elaborated, coarse, technology-independent and mapped stage contracts: consumed inputs, emitted artifacts, script boundaries, permitted side effects and default fallback for unclassified passes.
-- [ ] DAG-02 — Implement deterministic stage export with preserved semantic attributes, selection context and relevant provenance; test output ordering and identical repeated runs before claiming byte-exact reuse.
-- [ ] DAG-03 — Implement import validation, schema/build compatibility and object/model resolution; reject incomplete modules, invalid references and conflicting definitions without mutating the active design partially.
-- [ ] DAG-04 — Test per-stage roundtrip structural properties and equivalence; record which artifacts promise exact bytes, stable structure or only functional equivalence, and never conflate those contracts.
-- [ ] DAG-05 — Define initial explicit compilation-unit boundaries and isolated designs so ordinary `synth` selection restrictions are respected; retain a stock same-boundary recipe as a control.
-- [ ] DAG-06 — Link cached and rebuilt modules with interface, parameter specialization, name collision and blackbox checks; ensure deleted modules and stale definitions cannot reappear from cache.
-- [ ] DAG-07 — Test repeated shared implementations versus unique specializations and per-instance contexts; report unique compiled units separately from expanded instantiated cells.
-- [ ] DAG-08 — Build dependency edges from actual consumed source/configuration/stage inputs; record why each artifact invalidated, and conservatively propagate child semantic/interface changes to affected ancestors.
-- [ ] DAG-09 — Implement boundary summaries for constants, liveness and tied ports; retain parent records of consumed facts before attempting any selective stop in ancestor invalidation.
-- [ ] DAG-10 — Compare precise-summary invalidation against conservative full recomputation across changed child behavior, unchanged ports, package edits and revision reversals; keep a forced-conservative debug mode.
-- [ ] DAG-11 — Add the opt-in incremental stage driver, initially allowing full elaboration; export all required output, report stage costs and fall back cleanly on unsupported scripts or uncertain dependencies.
-- [ ] DAG-12 — Prove and benchmark heterogeneous local-edit histories, no-ops and broad edits; target meaningful multi-x improvement only on predeclared synthesis-dominated cases and publish residual bottlenecks.
+- [x] DAG-01 — Define elaborated, coarse, technology-independent and mapped stage contracts: consumed inputs, emitted artifacts, script boundaries, permitted side effects and default fallback for unclassified passes. ([evidence](docs/asic-roadmap/evidence/DAG-01.md))
+- [x] DAG-02 — Implement deterministic stage export with preserved semantic attributes, selection context and relevant provenance; test output ordering and identical repeated runs before claiming byte-exact reuse. ([evidence](docs/asic-roadmap/evidence/DAG-02.md))
+- [x] DAG-03 — Implement import validation, schema/build compatibility and object/model resolution; reject incomplete modules, invalid references and conflicting definitions without mutating the active design partially. ([evidence](docs/asic-roadmap/evidence/DAG-03.md))
+- [x] DAG-04 — Test per-stage roundtrip structural properties and equivalence; record which artifacts promise exact bytes, stable structure or only functional equivalence, and never conflate those contracts. ([evidence](docs/asic-roadmap/evidence/DAG-04.md))
+- [x] DAG-05 — Define initial explicit compilation-unit boundaries and isolated designs so ordinary `synth` selection restrictions are respected; retain a stock same-boundary recipe as a control. ([evidence](docs/asic-roadmap/evidence/DAG-05.md))
+- [x] DAG-06 — Link cached and rebuilt modules with interface, parameter specialization, name collision and blackbox checks; ensure deleted modules and stale definitions cannot reappear from cache. ([evidence](docs/asic-roadmap/evidence/DAG-06.md))
+- [x] DAG-07 — Test repeated shared implementations versus unique specializations and per-instance contexts; report unique compiled units separately from expanded instantiated cells. ([evidence](docs/asic-roadmap/evidence/DAG-07.md))
+- [x] DAG-08 — Build dependency edges from actual consumed source/configuration/stage inputs; record why each artifact invalidated, and conservatively propagate child semantic/interface changes to affected ancestors. ([evidence](docs/asic-roadmap/evidence/DAG-08.md))
+- [x] DAG-09 — Implement boundary summaries for constants, liveness and tied ports; retain parent records of consumed facts before attempting any selective stop in ancestor invalidation. ([evidence](docs/asic-roadmap/evidence/DAG-09.md))
+- [x] DAG-10 — Compare precise-summary invalidation against conservative full recomputation across changed child behavior, unchanged ports, package edits and revision reversals; keep a forced-conservative debug mode. ([evidence](docs/asic-roadmap/evidence/DAG-10.md))
+- [x] DAG-11 — Add the opt-in incremental stage driver, initially allowing full elaboration; export all required output, report stage costs and fall back cleanly on unsupported scripts or uncertain dependencies. ([evidence](docs/asic-roadmap/evidence/DAG-11.md))
+- [x] DAG-12 — Prove and benchmark heterogeneous local-edit histories, no-ops and broad edits; target meaningful multi-x improvement only on predeclared synthesis-dominated cases and publish residual bottlenecks. ([evidence](docs/asic-roadmap/evidence/DAG-12.md))
 
 ### W07 — REV: revisions and maintained analyses
 
 **Goal:** know which derived information remains valid. **Dependencies:** BAS/VAL; integrates with DAG. **Anchors:** `kernel/rtlil.*`, monitor/index/connectivity facilities; proposed revision and analysis-manager files. **Exit gate:** maintained analyses agree with fresh recomputation under legal mutations.
 
-- [ ] REV-01 — Specify change domains for names, attributes, connectivity, function/parameters, sequential behavior, interfaces, hierarchy, memory/process and unknown mutation; define sidecar lifetime and generation rules.
-- [ ] REV-02 — Audit mutation entry points and direct field writes in the first supported passes; classify unobservable writes explicitly and retain blackout invalidation rather than assuming monitors are complete.
-- [ ] REV-03 — Instrument audited creation/removal/rename/reconnect/parameter-change paths and module/design destruction; test revisions across delete/recreate, cloning, import and rollback.
-- [ ] REV-04 — Add a mutation scope and unknown/blackout fallback that invalidate all relevant analyses; test nested pass calls, thrown errors and scopes that terminate early.
-- [ ] REV-05 — Implement a lazy typed analysis registry with dependency versions and memory accounting; release module-owned cached data when the module dies or its identity changes.
-- [ ] REV-06 — Integrate a driver/user connectivity index and validate add/remove/reconnect updates against a fresh index, including aliases, constants, inouts and multi-driver unsupported cases.
-- [ ] REV-07 — Integrate canonical signal mapping with conservative rebuild on potentially splitting deletion/reconnection; add regressions that fail under naïve persistent union-find reuse.
-- [ ] REV-08 — Add hierarchy, structural-fingerprint and liveness analyses with explicit invalidators; test semantic attributes and observable interfaces rather than treating every rename as a logic change.
-- [ ] REV-09 — Build randomized legal mutation sequences and compare every maintained analysis to a fresh build after each edit; save deterministic seeds and minimized failures.
-- [ ] REV-10 — Add shadow-analysis mode for real synthesis passes and sanitizer coverage; unknown or contradictory mutation behavior must become visible failure or conservative invalidation.
-- [ ] REV-11 — Add analysis budgets/eviction and measure hit/build/invalidation costs; ensure maintaining analysis caches does not silently cause an unacceptable peak-memory regression.
-- [ ] REV-12 — Publish audited pass coverage, uninstrumented limitations and differential evidence; do not enable precise reuse for mutation paths that remain unaudited.
+- [x] REV-01 — Specify change domains for names, attributes, connectivity, function/parameters, sequential behavior, interfaces, hierarchy, memory/process and unknown mutation; define sidecar lifetime and generation rules. ([evidence](docs/asic-roadmap/evidence/REV-01.md))
+- [x] REV-02 — Audit mutation entry points and direct field writes in the first supported passes; classify unobservable writes explicitly and retain blackout invalidation rather than assuming monitors are complete. ([evidence](docs/asic-roadmap/evidence/REV-02.md))
+- [x] REV-03 — Instrument audited creation/removal/rename/reconnect/parameter-change paths and module/design destruction; test revisions across delete/recreate, cloning, import and rollback. ([evidence](docs/asic-roadmap/evidence/REV-03.md))
+- [x] REV-04 — Add a mutation scope and unknown/blackout fallback that invalidate all relevant analyses; test nested pass calls, thrown errors and scopes that terminate early. ([evidence](docs/asic-roadmap/evidence/REV-04.md))
+- [x] REV-05 — Implement a lazy typed analysis registry with dependency versions and memory accounting; release module-owned cached data when the module dies or its identity changes. ([evidence](docs/asic-roadmap/evidence/REV-05.md))
+- [x] REV-06 — Integrate a driver/user connectivity index and validate add/remove/reconnect updates against a fresh index, including aliases, constants, inouts and multi-driver unsupported cases. ([evidence](docs/asic-roadmap/evidence/REV-06.md))
+- [x] REV-07 — Integrate canonical signal mapping with conservative rebuild on potentially splitting deletion/reconnection; add regressions that fail under naïve persistent union-find reuse. ([evidence](docs/asic-roadmap/evidence/REV-07.md))
+- [x] REV-08 — Add hierarchy, structural-fingerprint and liveness analyses with explicit invalidators; test semantic attributes and observable interfaces rather than treating every rename as a logic change. ([evidence](docs/asic-roadmap/evidence/REV-08.md))
+- [x] REV-09 — Build randomized legal mutation sequences and compare every maintained analysis to a fresh build after each edit; save deterministic seeds and minimized failures. ([evidence](docs/asic-roadmap/evidence/REV-09.md))
+- [x] REV-10 — Add shadow-analysis mode for real synthesis passes and sanitizer coverage; unknown or contradictory mutation behavior must become visible failure or conservative invalidation. ([evidence](docs/asic-roadmap/evidence/REV-10.md))
+- [x] REV-11 — Add analysis budgets/eviction and measure hit/build/invalidation costs; ensure maintaining analysis caches does not silently cause an unacceptable peak-memory regression. ([evidence](docs/asic-roadmap/evidence/REV-11.md))
+- [x] REV-12 — Publish audited pass coverage, uninstrumented limitations and differential evidence; do not enable precise reuse for mutation paths that remain unaudited. ([evidence](docs/asic-roadmap/evidence/REV-12.md))
 
 ### W08 — OPT: pass preservation and dirty optimization
 
 **Goal:** avoid unnecessary repeated optimization without changing correctness/fixed-point behavior. **Dependencies:** REV and DAG. **Anchors:** `kernel/register.*`, `passes/opt/opt.cc` and selected passes. **Exit gate:** same clean recipe behavior and measured avoided work.
 
-- [ ] OPT-01 — Add optional pass-effects/preservation metadata with conservative defaults; separate declared potential effects from actual observed changes and preserve compatibility for unannotated passes.
-- [ ] OPT-02 — Connect pass pre/post hooks to mutation scopes, including nested calls and partial selections; test that a thrown pass error cannot leave cached analyses falsely valid.
-- [ ] OPT-03 — Validate declarations against shadow rebuilds and observed events; deliberately misdeclare a test pass and ensure the checker detects the invalid preservation claim.
-- [ ] OPT-04 — Document the audit procedure and unit-test obligations for future pass annotations; require source/effect review before precise reuse is enabled.
-- [ ] OPT-05 — Annotate `opt_clean` and selected `opt_expr` behavior first, with liveness/connectivity/function tests; keep unsupported attributes and unusual cells on a conservative path.
-- [ ] OPT-06 — Annotate measured hot merge/mux passes, including nonlocal structural-merge consequences and priority semantics; compare results with unmodified scheduling on adversarial inputs.
-- [ ] OPT-07 — Audit `opt_dff` and hierarchy-related effects separately; changes to enables/resets/ports must invalidate their appropriate sequential and boundary analyses.
-- [ ] OPT-08 — Replace unnecessary whole-module revisits with a dirty-module queue where contracts permit; preserve pass ordering and termination behavior under repeated fixed-point iterations.
-- [ ] OPT-09 — Introduce a bounded within-pass worklist for one measured hotspot, explicitly handling upstream liveness and downstream simplification propagation; do not generalize before differential evidence.
-- [ ] OPT-10 — Test interacting passes, oscillating/degenerate structures, partial selection and cross-hierarchy facts; ensure queue logic neither misses work nor fails to terminate.
-- [ ] OPT-11 — Record visits, scans and rebuilt analyses alongside wall time; show which repeated work vanished and report memory/overhead on small and large designs.
-- [ ] OPT-12 — Run stock/fork clean and incremental suites with exact-recipe controls; accept only with required proofs and no unexplained quality or cold-build regressions.
+- [x] OPT-01 — Add optional pass-effects/preservation metadata with conservative defaults; separate declared potential effects from actual observed changes and preserve compatibility for unannotated passes. ([evidence](docs/asic-roadmap/evidence/OPT-01.md))
+- [x] OPT-02 — Connect pass pre/post hooks to mutation scopes, including nested calls and partial selections; test that a thrown pass error cannot leave cached analyses falsely valid. ([evidence](docs/asic-roadmap/evidence/OPT-02.md))
+- [x] OPT-03 — Validate declarations against shadow rebuilds and observed events; deliberately misdeclare a test pass and ensure the checker detects the invalid preservation claim. ([evidence](docs/asic-roadmap/evidence/OPT-03.md))
+- [x] OPT-04 — Document the audit procedure and unit-test obligations for future pass annotations; require source/effect review before precise reuse is enabled. ([evidence](docs/asic-roadmap/evidence/OPT-04.md))
+- [x] OPT-05 — Annotate `opt_clean` and selected `opt_expr` behavior first, with liveness/connectivity/function tests; keep unsupported attributes and unusual cells on a conservative path. ([evidence](docs/asic-roadmap/evidence/OPT-05.md))
+- [x] OPT-06 — Annotate measured hot merge/mux passes, including nonlocal structural-merge consequences and priority semantics; compare results with unmodified scheduling on adversarial inputs. ([evidence](docs/asic-roadmap/evidence/OPT-06.md))
+- [x] OPT-07 — Audit `opt_dff` and hierarchy-related effects separately; changes to enables/resets/ports must invalidate their appropriate sequential and boundary analyses. ([evidence](docs/asic-roadmap/evidence/OPT-07.md))
+- [x] OPT-08 — Replace unnecessary whole-module revisits with a dirty-module queue where contracts permit; preserve pass ordering and termination behavior under repeated fixed-point iterations. ([evidence](docs/asic-roadmap/evidence/OPT-08.md))
+- [x] OPT-09 — Introduce a bounded within-pass worklist for one measured hotspot, explicitly handling upstream liveness and downstream simplification propagation; do not generalize before differential evidence. ([evidence](docs/asic-roadmap/evidence/OPT-09.md))
+- [x] OPT-10 — Test interacting passes, oscillating/degenerate structures, partial selection and cross-hierarchy facts; ensure queue logic neither misses work nor fails to terminate. ([evidence](docs/asic-roadmap/evidence/OPT-10.md))
+- [x] OPT-11 — Record visits, scans and rebuilt analyses alongside wall time; show which repeated work vanished and report memory/overhead on small and large designs. ([evidence](docs/asic-roadmap/evidence/OPT-11.md))
+- [x] OPT-12 — Run stock/fork clean and incremental suites with exact-recipe controls; accept only with required proofs and no unexplained quality or cold-build regressions. ([evidence](docs/asic-roadmap/evidence/OPT-12.md))
 
 ### W09 — CAP: capacity, memory and bounded scheduling
 
 **Goal:** make large ASIC compilation practical without speculative rewrites. **Dependencies:** BAS profiling; CAS/REV as relevant. **Anchors:** measured hot paths, `design.cc`, signal analysis, mapping lifecycle. **Exit gate:** reproducible measured savings and explicit supported capacities.
 
-- [ ] CAP-01 — Generate repeated-tile, heterogeneous-tile and large-single-module capacity cases at increasing sizes; verify observability and report unique modules, expanded cells, pins/nets and macro bits separately.
-- [ ] CAP-02 — Profile allocations, copies, temporary lifetimes and traversal counts by stage; retain flamegraphs/allocation reports with exact inputs and avoid inferring bottlenecks from source appearance alone.
-- [ ] CAP-03 — Fix the largest reproducible superlinear traversal or allocation hotspot with a small regression; show scaling curves before/after instead of one favorable size.
-- [ ] CAP-04 — Replace one measured whole-design snapshot with a bounded unit/region snapshot where semantics permit; test rollback/isolation and compare peak live representations.
-- [ ] CAP-05 — Release obsolete mapper/intermediate buffers at measured lifetime boundaries; verify exception/cancellation cleanup and avoid invalidating data still referenced by asynchronous worker results.
-- [ ] CAP-06 — Evaluate compact hot-path arrays/indices for a measured analysis; include construction/update costs and keep rich names/provenance outside hot loops without discarding required diagnostics.
-- [ ] CAP-07 — Reuse immutable library/template data safely and account for per-worker duplication; validate library changes invalidate the correct shared objects and persistent entries.
-- [ ] CAP-08 — Build a memory-budgeted scheduler for independent module/map/proof jobs; apply admission control, cancellation and high-water feedback rather than launching one job per core unconditionally.
-- [ ] CAP-09 — Make worker outputs immutable proposals with revision preconditions and deterministic commit order; reject stale/conflicting outputs and test multiple completion orders.
-- [ ] CAP-10 — Run controlled 10k/100k/1M scale tests and expand only with resource evidence; distinguish loading, mapping, checkpointing, timing and physical capability claims.
-- [ ] CAP-11 — Test near-memory-limit, disk-full, OOM/kill and restart behavior; failure must remain diagnosable and must not publish valid-looking partial artifacts.
-- [ ] CAP-12 — Publish cold/warm wall time, aggregate memory and scaling, including worst regressions; assess the aspirational 30% RSS reduction only on predeclared cases with removable duplication.
+- [x] CAP-01 — Generate repeated-tile, heterogeneous-tile and large-single-module capacity cases at increasing sizes; verify observability and report unique modules, expanded cells, pins/nets and macro bits separately. ([evidence](docs/asic-roadmap/evidence/CAP-01.md))
+- [x] CAP-02 — Profile allocations, copies, temporary lifetimes and traversal counts by stage; retain flamegraphs/allocation reports with exact inputs and avoid inferring bottlenecks from source appearance alone. ([evidence](docs/asic-roadmap/evidence/CAP-02.md))
+- [x] CAP-03 — Fix the largest reproducible superlinear traversal or allocation hotspot with a small regression; show scaling curves before/after instead of one favorable size. ([evidence](docs/asic-roadmap/evidence/CAP-03.md))
+- [x] CAP-04 — Replace one measured whole-design snapshot with a bounded unit/region snapshot where semantics permit; test rollback/isolation and compare peak live representations. ([evidence](docs/asic-roadmap/evidence/CAP-04.md))
+- [x] CAP-05 — Release obsolete mapper/intermediate buffers at measured lifetime boundaries; verify exception/cancellation cleanup and avoid invalidating data still referenced by asynchronous worker results. ([evidence](docs/asic-roadmap/evidence/CAP-05.md))
+- [x] CAP-06 — Evaluate compact hot-path arrays/indices for a measured analysis; include construction/update costs and keep rich names/provenance outside hot loops without discarding required diagnostics. ([evidence](docs/asic-roadmap/evidence/CAP-06.md))
+- [x] CAP-07 — Reuse immutable library/template data safely and account for per-worker duplication; validate library changes invalidate the correct shared objects and persistent entries. ([evidence](docs/asic-roadmap/evidence/CAP-07.md))
+- [x] CAP-08 — Build a memory-budgeted scheduler for independent module/map/proof jobs; apply admission control, cancellation and high-water feedback rather than launching one job per core unconditionally. ([evidence](docs/asic-roadmap/evidence/CAP-08.md))
+- [x] CAP-09 — Make worker outputs immutable proposals with revision preconditions and deterministic commit order; reject stale/conflicting outputs and test multiple completion orders. ([evidence](docs/asic-roadmap/evidence/CAP-09.md))
+- [x] CAP-10 — Run controlled 10k/100k/1M scale tests and expand only with resource evidence; distinguish loading, mapping, checkpointing, timing and physical capability claims. ([evidence](docs/asic-roadmap/evidence/CAP-10.md))
+- [x] CAP-11 — Test near-memory-limit, disk-full, OOM/kill and restart behavior; failure must remain diagnosable and must not publish valid-looking partial artifacts. ([evidence](docs/asic-roadmap/evidence/CAP-11.md))
+- [x] CAP-12 — Publish cold/warm wall time, aggregate memory and scaling, including worst regressions; assess the aspirational 30% RSS reduction only on predeclared cases with removable duplication. ([evidence](docs/asic-roadmap/evidence/CAP-12.md))
 
 ### W10 — MEM: ASIC memories, macros and legal fallback
 
 **Goal:** prevent accidental flop explosions and incorrect macro substitutions. **Dependencies:** VAL and OLN. **Anchors:** `passes/memory/memlib.*`, `memory_libmap.cc`, `memory_map.cc`, `tests/memlib`. **Exit gate:** every significant memory is explicitly accounted for and semantically modeled.
 
-- [ ] MEM-01 — Inventory memory inference/mapping in the pinned recipe and emit width/depth/ports/clock/enable/mask/latency summaries before lowering; verify report completeness on mixed-memory designs.
-- [ ] MEM-02 — Define an opt-in ASIC fallback policy with size threshold and explicit per-memory exceptions; distinguish intentional small flop storage from unexpected large unmatched memories.
-- [ ] MEM-03 — Enforce the policy before destructive flop/decoder expansion and emit actionable errors naming the unmatched behavior; test unsupported memory shapes without exhausting resources.
-- [ ] MEM-04 — Create semantic fingerprints for read/write ports, collision/read-during-write behavior, masks, latency and initialization; same dimensions with different semantics must not share implementations.
-- [ ] MEM-05 — Include memlib rules, mapping wrappers, functional models and relevant library/model contents in artifact dependencies; test content changes even when names and timestamps remain unchanged.
-- [ ] MEM-06 — Build functional reference models and tests for synchronous/asynchronous read, byte enables and defined/undefined collision cases; document assumptions instead of treating all behaviors as identical.
-- [ ] MEM-07 — Validate macro timing/LEF/netlist/power-pin interface consistency in OpenLane; separate synthesis blackboxing, functional proof and physical integration responsibilities.
-- [ ] MEM-08 — Test macro-unavailable, incompatible-port, changed-depth and changed-initialization transitions; require remapping or explicit failure rather than stale macro reuse.
-- [ ] MEM-09 — Track mapped macros, deliberate flop memories, unmatched memories and total represented bits in JSON; prevent macro bits from being reported as standard-cell instance capacity.
-- [ ] MEM-10 — Add macro-boundary invalidation to hierarchical artifacts and timing context; changed abstract/timing models may preserve RTL elaboration while invalidating characterization and physical state.
-- [ ] MEM-11 — Replay mixed CPU/DSP/GPU memory-interface fixtures through proof and physical smoke lanes with licensed/redistributable models; include a deliberately incorrect wrapper rejected by the oracle.
-- [ ] MEM-12 — Publish the supported macro semantics matrix and strict-policy regression report; no large unexplained memory fallback is acceptable under the declared ASIC envelope.
+- [x] MEM-01 — Inventory memory inference/mapping in the pinned recipe and emit width/depth/ports/clock/enable/mask/latency summaries before lowering; verify report completeness on mixed-memory designs. ([evidence](docs/asic-roadmap/evidence/MEM-01.md))
+- [x] MEM-02 — Define an opt-in ASIC fallback policy with size threshold and explicit per-memory exceptions; distinguish intentional small flop storage from unexpected large unmatched memories. ([evidence](docs/asic-roadmap/evidence/MEM-02.md))
+- [x] MEM-03 — Enforce the policy before destructive flop/decoder expansion and emit actionable errors naming the unmatched behavior; test unsupported memory shapes without exhausting resources. ([evidence](docs/asic-roadmap/evidence/MEM-03.md))
+- [x] MEM-04 — Create semantic fingerprints for read/write ports, collision/read-during-write behavior, masks, latency and initialization; same dimensions with different semantics must not share implementations. ([evidence](docs/asic-roadmap/evidence/MEM-04.md))
+- [x] MEM-05 — Include memlib rules, mapping wrappers, functional models and relevant library/model contents in artifact dependencies; test content changes even when names and timestamps remain unchanged. ([evidence](docs/asic-roadmap/evidence/MEM-05.md))
+- [x] MEM-06 — Build functional reference models and tests for synchronous/asynchronous read, byte enables and defined/undefined collision cases; document assumptions instead of treating all behaviors as identical. ([evidence](docs/asic-roadmap/evidence/MEM-06.md))
+- [x] MEM-07 — Validate macro timing/LEF/netlist/power-pin interface consistency in OpenLane; separate synthesis blackboxing, functional proof and physical integration responsibilities. ([evidence](docs/asic-roadmap/evidence/MEM-07.md))
+- [x] MEM-08 — Test macro-unavailable, incompatible-port, changed-depth and changed-initialization transitions; require remapping or explicit failure rather than stale macro reuse. ([evidence](docs/asic-roadmap/evidence/MEM-08.md))
+- [x] MEM-09 — Track mapped macros, deliberate flop memories, unmatched memories and total represented bits in JSON; prevent macro bits from being reported as standard-cell instance capacity. ([evidence](docs/asic-roadmap/evidence/MEM-09.md))
+- [x] MEM-10 — Add macro-boundary invalidation to hierarchical artifacts and timing context; changed abstract/timing models may preserve RTL elaboration while invalidating characterization and physical state. ([evidence](docs/asic-roadmap/evidence/MEM-10.md))
+- [x] MEM-11 — Replay mixed CPU/DSP/GPU memory-interface fixtures through proof and physical smoke lanes with licensed/redistributable models; include a deliberately incorrect wrapper rejected by the oracle. ([evidence](docs/asic-roadmap/evidence/MEM-11.md))
+- [x] MEM-12 — Publish the supported macro semantics matrix and strict-policy regression report; no large unexplained memory fallback is acceptable under the declared ASIC envelope. ([evidence](docs/asic-roadmap/evidence/MEM-12.md))
 
 ### W11 — TIM: scenario-aware timing and constraint lifetime
 
 **Goal:** make timing a trustworthy synthesis input using OpenSTA. **Dependencies:** OLN/REV/VAL. **Proposed anchors:** timing-service interface, existing `techlibs/common/opensta*`; narrow provider outside core as needed. **Exit gate:** same-design fresh/incremental agreement and no silent constraint loss.
 
-- [ ] TIM-01 — Pin the actual OpenSTA version/API used by the flow and record scenario support; inspect integration/licensing requirements without assuming an upstream API exists in the pinned OpenROAD build.
-- [ ] TIM-02 — Specify units, rise/fall, min/max, setup/hold, early/late, clock domain, corner/mode, derates and missing values in the timing contract; validate schema inconsistencies.
-- [ ] TIM-03 — Implement a fake provider and deterministic service tests before binding an engine; test revision preconditions, unavailable queries, connection loss and cancellation.
-- [ ] TIM-04 — Implement a clean file/sidecar provider using identical Liberty/SDC/parasitic assumptions to OpenLane; capture exact timing commands and reference inputs.
-- [ ] TIM-05 — Add generation-aware logical object and pin correspondence for timing queries; test rename, flattening, replacement, cloning and delete/recreate without name-based identity assumptions.
-- [ ] TIM-06 — Implement a constraint-binding registry and audit unresolved collections, clocks and exceptions; preserve or explicitly reject transformations that remove/alter referenced objects.
-- [ ] TIM-07 — Add incremental netlist-edit notifications through supported engine interfaces with conservative fallback; test changed loads, reconnections and upstream/downstream propagation beyond the edited gate.
-- [ ] TIM-08 — Define invalidation for SDC/library/scenario/clock changes, including full recomputation when necessary; do not claim all timing changes are local or that false paths are functional don't-cares.
-- [ ] TIM-09 — Compare incremental and clean timing on the identical updated netlist/parasitics, endpoint coverage and scenarios; calibrate absolute-plus-relative tolerances instead of adopting an arbitrary universal 1 ps threshold.
-- [ ] TIM-10 — Integrate timing queries into one non-mutating candidate evaluation pilot and record electrical constraints; verify setup improvement cannot silently bypass hold/slew/capacitance checks.
-- [ ] TIM-11 — Profile local/broad edit update costs and service memory; report invalidated cones and expensive global fallbacks, with the ≤20% clean-time target treated as workload-dependent.
-- [ ] TIM-12 — Publish constraint coverage, unsupported SDC/scenario cases and fresh-differential results; gate production timing-driven decisions on this evidence, not simply on engine integration compiling.
+- [x] TIM-01 — Pin the actual OpenSTA version/API used by the flow and record scenario support; inspect integration/licensing requirements without assuming an upstream API exists in the pinned OpenROAD build. ([evidence](docs/asic-roadmap/evidence/TIM-01.md))
+- [x] TIM-02 — Specify units, rise/fall, min/max, setup/hold, early/late, clock domain, corner/mode, derates and missing values in the timing contract; validate schema inconsistencies. ([evidence](docs/asic-roadmap/evidence/TIM-02.md))
+- [x] TIM-03 — Implement a fake provider and deterministic service tests before binding an engine; test revision preconditions, unavailable queries, connection loss and cancellation. ([evidence](docs/asic-roadmap/evidence/TIM-03.md))
+- [x] TIM-04 — Implement a clean file/sidecar provider using identical Liberty/SDC/parasitic assumptions to OpenLane; capture exact timing commands and reference inputs. ([evidence](docs/asic-roadmap/evidence/TIM-04.md))
+- [x] TIM-05 — Add generation-aware logical object and pin correspondence for timing queries; test rename, flattening, replacement, cloning and delete/recreate without name-based identity assumptions. ([evidence](docs/asic-roadmap/evidence/TIM-05.md))
+- [x] TIM-06 — Implement a constraint-binding registry and audit unresolved collections, clocks and exceptions; preserve or explicitly reject transformations that remove/alter referenced objects. ([evidence](docs/asic-roadmap/evidence/TIM-06.md))
+- [x] TIM-07 — Add incremental netlist-edit notifications through supported engine interfaces with conservative fallback; test changed loads, reconnections and upstream/downstream propagation beyond the edited gate. ([evidence](docs/asic-roadmap/evidence/TIM-07.md))
+- [x] TIM-08 — Define invalidation for SDC/library/scenario/clock changes, including full recomputation when necessary; do not claim all timing changes are local or that false paths are functional don't-cares. ([evidence](docs/asic-roadmap/evidence/TIM-08.md))
+- [x] TIM-09 — Compare incremental and clean timing on the identical updated netlist/parasitics, endpoint coverage and scenarios; calibrate absolute-plus-relative tolerances instead of adopting an arbitrary universal 1 ps threshold. ([evidence](docs/asic-roadmap/evidence/TIM-09.md))
+- [x] TIM-10 — Integrate timing queries into one non-mutating candidate evaluation pilot and record electrical constraints; verify setup improvement cannot silently bypass hold/slew/capacitance checks. ([evidence](docs/asic-roadmap/evidence/TIM-10.md))
+- [x] TIM-11 — Profile local/broad edit update costs and service memory; report invalidated cones and expensive global fallbacks, with the ≤20% clean-time target treated as workload-dependent. ([evidence](docs/asic-roadmap/evidence/TIM-11.md))
+- [x] TIM-12 — Publish constraint coverage, unsupported SDC/scenario cases and fresh-differential results; gate production timing-driven decisions on this evidence, not simply on engine integration compiling. ([evidence](docs/asic-roadmap/evidence/TIM-12.md))
 
 ### W12 — PHY: OpenROAD physical context and change correspondence
 
 **Goal:** obtain valid physical feedback without adding a placer to Yosys. **Dependencies:** OLN/TIM/REV. **Proposed anchors:** `kernel/physical_context.*`, integration schemas and OpenROAD provider. **Exit gate:** stale or mismatched context cannot silently guide accepted optimization.
 
-- [ ] PHY-01 — Inspect the pinned OpenROAD/OpenDB Tcl/Python/C++ interfaces and define the smallest supported provider; prefer existing interfaces and document any narrowly necessary upstream patch.
-- [ ] PHY-02 — Specify netlist/ODB revision, topology, library/SDC/scenario identity, coordinate/RC units, model fidelity and freshness; reject mismatched context before candidate evaluation.
-- [ ] PHY-03 — Export cell/pin placement, net topology, estimated/routed RC, macro/blockage and congestion summaries; encode unavailable fields explicitly and test unit conversion.
-- [ ] PHY-04 — Build correspondence across synthesis import and downstream buffering/sizing/cloning; distinguish original semantic lineage from current physical object identity and verify mappings on actual netlists.
-- [ ] PHY-05 — Define the versioned netlist-change manifest with additions/removals/reconnections, type/parameter/interface changes, unchanged units, constraint changes and preconditions; validate malformed and unsupported edits.
-- [ ] PHY-06 — Implement report-only manifest consumption that predicts invalidation without editing ODB; compare predicted changed objects with a clean B import before enabling any physical reuse.
-- [ ] PHY-07 — Add placement/global-route/extracted model labels and per-object validity rules; topology changes invalidate affected RC rather than preserving it because names survive.
-- [ ] PHY-08 — Implement bounded characterization jobs for a candidate shortlist in isolated physical states; ensure trial results cannot corrupt the accepted best-known implementation.
-- [ ] PHY-09 — Add stale-context, missing-object, changed-library/corner, changed-clock and mismatched-netlist tests; fail or recharacterize conservatively instead of fabricating values.
-- [ ] PHY-10 — Measure candidate ranking against actual placed/routed outcomes and record model fidelity; do not promote a predictor solely for low average absolute delay error.
-- [ ] PHY-11 — Integrate provider artifacts into declared OpenLane state/metrics with pinning and cleanup; distinguish snapshot transport from persistent RPC so the protocol can evolve independently.
-- [ ] PHY-12 — Publish the physical-context compatibility/freshness matrix and characterization overhead; enable physical-aware selection only for validated object and scenario classes.
+- [x] PHY-01 — Inspect the pinned OpenROAD/OpenDB Tcl/Python/C++ interfaces and define the smallest supported provider; prefer existing interfaces and document any narrowly necessary upstream patch. ([evidence](docs/asic-roadmap/evidence/PHY-01.md))
+- [x] PHY-02 — Specify netlist/ODB revision, topology, library/SDC/scenario identity, coordinate/RC units, model fidelity and freshness; reject mismatched context before candidate evaluation. ([evidence](docs/asic-roadmap/evidence/PHY-02.md))
+- [x] PHY-03 — Export cell/pin placement, net topology, estimated/routed RC, macro/blockage and congestion summaries; encode unavailable fields explicitly and test unit conversion. ([evidence](docs/asic-roadmap/evidence/PHY-03.md))
+- [x] PHY-04 — Build correspondence across synthesis import and downstream buffering/sizing/cloning; distinguish original semantic lineage from current physical object identity and verify mappings on actual netlists. ([evidence](docs/asic-roadmap/evidence/PHY-04.md))
+- [x] PHY-05 — Define the versioned netlist-change manifest with additions/removals/reconnections, type/parameter/interface changes, unchanged units, constraint changes and preconditions; validate malformed and unsupported edits. ([evidence](docs/asic-roadmap/evidence/PHY-05.md))
+- [x] PHY-06 — Implement report-only manifest consumption that predicts invalidation without editing ODB; compare predicted changed objects with a clean B import before enabling any physical reuse. ([evidence](docs/asic-roadmap/evidence/PHY-06.md))
+- [x] PHY-07 — Add placement/global-route/extracted model labels and per-object validity rules; topology changes invalidate affected RC rather than preserving it because names survive. ([evidence](docs/asic-roadmap/evidence/PHY-07.md))
+- [x] PHY-08 — Implement bounded characterization jobs for a candidate shortlist in isolated physical states; ensure trial results cannot corrupt the accepted best-known implementation. ([evidence](docs/asic-roadmap/evidence/PHY-08.md))
+- [x] PHY-09 — Add stale-context, missing-object, changed-library/corner, changed-clock and mismatched-netlist tests; fail or recharacterize conservatively instead of fabricating values. ([evidence](docs/asic-roadmap/evidence/PHY-09.md))
+- [x] PHY-10 — Measure candidate ranking against actual placed/routed outcomes and record model fidelity; do not promote a predictor solely for low average absolute delay error. ([evidence](docs/asic-roadmap/evidence/PHY-10.md))
+- [x] PHY-11 — Integrate provider artifacts into declared OpenLane state/metrics with pinning and cleanup; distinguish snapshot transport from persistent RPC so the protocol can evolve independently. ([evidence](docs/asic-roadmap/evidence/PHY-11.md))
+- [x] PHY-12 — Publish the physical-context compatibility/freshness matrix and characterization overhead; enable physical-aware selection only for validated object and scenario classes. ([evidence](docs/asic-roadmap/evidence/PHY-12.md))
 
 ### W13 — WIR: typed word-level regions and transactions
 

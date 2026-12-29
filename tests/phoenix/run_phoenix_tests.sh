@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (18 passes)..."
+echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (26 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share" >/dev/null
+"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share; help phoenix_dag_stage; help phoenix_dag_synth; help phoenix_rev_audit; help phoenix_dirty_opt; help phoenix_cap_sched; help phoenix_mem_guard; help phoenix_tim_service; help phoenix_phy_context" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -1861,4 +1861,426 @@ print("  T20 PASS:", {
 })
 PY
 
-echo "ALL 21/21 PHOENIX YOSYS-DEV TESTS (T0-T20) PASSED"
+echo "[T21] Milestone M2 (DAG-01..12, REV-01..12, OPT-01..12: phoenix_dag_stage, phoenix_dag_synth, phoenix_rev_audit, phoenix_dirty_opt)..."
+"$YOSYS_BIN" -q -p "phoenix_dag_stage -selftest -json $TMP_DIR/t21_stage_st.json"
+
+cat > "$TMP_DIR/t21_dag_v1.v" <<'EOF'
+module leaf_const(input [3:0] a, input [3:0] unused_b, output [3:0] y, output zero_flag);
+  wire [3:0] t = (a ^ 4'h5) ^ 4'h5;
+  assign y = t + 4'd1;
+  assign zero_flag = 1'b0;
+endmodule
+module mid_alu(input [3:0] x, input [3:0] b, output [3:0] z);
+  wire [3:0] ly;
+  wire zf;
+  leaf_const u_leaf(.a(x), .unused_b(b), .y(ly), .zero_flag(zf));
+  assign z = zf ? 4'hF : (ly ^ b);
+endmodule
+module top_dag(input [3:0] in_a, input [3:0] in_b, output [3:0] out_y);
+  wire [3:0] m0, m1;
+  mid_alu u0(.x(in_a), .b(in_b), .z(m0));
+  mid_alu u1(.x(in_b), .b(in_a), .z(m1));
+  assign out_y = m0 + m1;
+endmodule
+module dead_unreferenced_mod(input a, output y);
+  assign y = ~a;
+endmodule
+EOF
+
+# Boundary-preserving internal refactor of leaf_const (exact same function & boundary summary, different internal RTL!)
+cat > "$TMP_DIR/t21_dag_v2_bpres.v" <<'EOF'
+module leaf_const(input [3:0] a, input [3:0] unused_b, output [3:0] y, output zero_flag);
+  wire [3:0] t2 = (a | 4'h0) & 4'hF;
+  assign y = 4'd1 + t2;
+  assign zero_flag = a[0] & ~a[0];
+endmodule
+module mid_alu(input [3:0] x, input [3:0] b, output [3:0] z);
+  wire [3:0] ly;
+  wire zf;
+  leaf_const u_leaf(.a(x), .unused_b(b), .y(ly), .zero_flag(zf));
+  assign z = zf ? 4'hF : (ly ^ b);
+endmodule
+module top_dag(input [3:0] in_a, input [3:0] in_b, output [3:0] out_y);
+  wire [3:0] m0, m1;
+  mid_alu u0(.x(in_a), .b(in_b), .z(m0));
+  mid_alu u1(.x(in_b), .b(in_a), .z(m1));
+  assign out_y = m0 + m1;
+endmodule
+EOF
+
+# Cold, warm, and boundary-preserving edit under -precise_boundary
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  phoenix_dag_synth -top top_dag -liberty $TINY_LIB -cache_dir $TMP_DIR/t21_dag_cache -precise_boundary -stats_json $TMP_DIR/t21_dag_cold.json;
+  flatten; opt_clean;
+  write_verilog -noattr $TMP_DIR/t21_dag_mapped.v;
+"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  phoenix_dag_synth -top top_dag -liberty $TINY_LIB -cache_dir $TMP_DIR/t21_dag_cache -precise_boundary -stats_json $TMP_DIR/t21_dag_warm.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t21_dag_v2_bpres.v;
+  phoenix_dag_synth -top top_dag -liberty $TINY_LIB -cache_dir $TMP_DIR/t21_dag_cache -precise_boundary -stats_json $TMP_DIR/t21_dag_bpres.json;
+"
+# Unclassified extra coarse pass triggers safe clean fallback (DAG-11)
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TINY_LIB;
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  phoenix_dag_synth -top top_dag -liberty $TINY_LIB -cache_dir $TMP_DIR/t21_dag_cache -extra_coarse_script \"stat\" -stats_json $TMP_DIR/t21_dag_unclass.json;
+"
+# Formal equivalence of multi-stage DAG linked output against golden RTL
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  hierarchy -check -top top_dag; proc; flatten; opt_clean;
+  design -stash gold_dag;
+  read_verilog $TINY_CELLS $TMP_DIR/t21_dag_mapped.v;
+  hierarchy -check -top top_dag; proc; flatten; opt_clean;
+  rename top_dag gate_dag;
+  design -copy-from gold_dag -as gold_dag top_dag;
+  equiv_make gold_dag gate_dag equiv_dag;
+  hierarchy -top equiv_dag;
+  equiv_simple;
+  equiv_status -assert;
+"
+
+# REV-01..12 & OPT-01..12 audit, fuzzer, misdeclare detector, dirty-queue fixed-point + formal proof
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  hierarchy -check -top top_dag; proc;
+  phoenix_rev_audit -selftest -fuzz_seeds 5 -fuzz_steps 30 -shadow_run \"opt_expr; opt_merge; opt_clean\" -json $TMP_DIR/t21_rev.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  hierarchy -check -top top_dag; proc;
+  design -save raw_opt;
+  flatten; opt_clean;
+  design -stash gold_opt;
+  design -load raw_opt;
+  select top_dag; opt_clean; select -clear;
+  phoenix_dirty_opt -selftest_misdeclare -shadow_verify -stats_json $TMP_DIR/t21_opt.json;
+  flatten; opt_clean;
+  rename top_dag gate_opt;
+  design -copy-from gold_opt -as gold_opt top_dag;
+  equiv_make gold_opt gate_opt equiv_opt;
+  hierarchy -top equiv_opt;
+  equiv_simple;
+  equiv_status -assert;
+"
+
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+td = pathlib.Path(sys.argv[1])
+st = json.loads((td / "t21_stage_st.json").read_text())
+assert st["passed"] is True, st
+cold = json.loads((td / "t21_dag_cold.json").read_text())
+warm = json.loads((td / "t21_dag_warm.json").read_text())
+bpres = json.loads((td / "t21_dag_bpres.json").read_text())
+uncl = json.loads((td / "t21_dag_unclass.json").read_text())
+assert cold["unique_compiled_units"] == 3 and cold["expanded_unit_instances"] == 5 and cold["pruned_unreachable_modules"] == 1, cold
+assert all(warm["stages"][s]["hits"] == 3 and warm["stages"][s]["misses"] == 0 for s in ("elaborated", "coarse", "tech_indep", "mapped")), warm
+# Under precise_boundary, editing leaf_const internally without changing its boundary summary keeps mid_alu & top_dag as CACHE_HIT!
+unit_map = {u["module"]: u for u in bpres["units"]}
+assert unit_map["\\mid_alu"]["stage_hits"] == [True, True, True, True], bpres
+assert unit_map["\\top_dag"]["stage_hits"] == [True, True, True, True], bpres
+assert uncl["fallback_clean_unclassified"] is True and uncl["unclassified_pass"] == "stat", uncl
+
+rev = json.loads((td / "t21_rev.json").read_text())
+assert rev["passed"] is True and rev["fuzz_total_steps"] == 150 and rev["fuzz_mismatches"] == 0, rev
+opt = json.loads((td / "t21_opt.json").read_text())
+assert opt["misdeclare_selftest_detected"] is True and opt["terminated_at_fixed_point"] is True, opt
+assert opt["avoided_module_visits"] >= 1, opt
+print("  T21 PASS:", {
+    "dag_units": f"{cold['unique_compiled_units']} unique / {cold['expanded_unit_instances']} expanded",
+    "precise_boundary_parent_hits": "2/2 parents skipped rebuild",
+    "rev_fuzz": f"{rev['fuzz_total_steps']} steps / 0 mismatches",
+    "dirty_opt_avoided_visits": opt["avoided_module_visits"],
+})
+PY
+
+echo "[T22] Milestone M3 (CAP-01..12, MEM-01..12: phoenix_cap_sched 10k/100k/1M suite, phoenix_mem_guard & macro validator)..."
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t21_dag_v1.v;
+  hierarchy -check -top top_dag; proc;
+  phoenix_cap_sched -top top_dag -liberty $TMP_DIR/mock28_rvt.lib -mem_budget_mb 32 -workers 4 -scale_suite -selftest_faults -json $TMP_DIR/t22_cap.json;
+"
+
+# Unpack mock28 SRAM TT Liberty for MEM-11 LEF/Liberty/Verilog macro consistency check
+SRAM28_DIR="$PDKS_ROOT/mock28/IP/SRAM"
+python3 - "$SRAM28_DIR/liberty/sram_mock28_256x64m8_1rw_tt_0p90v_25c.lib.gz" "$TMP_DIR/sram28_tt.lib" <<'PY'
+import gzip, pathlib, sys
+pathlib.Path(sys.argv[2]).write_bytes(gzip.decompress(pathlib.Path(sys.argv[1]).read_bytes()))
+PY
+
+cat > "$TMP_DIR/t22_big_unmapped_ram.v" <<'EOF'
+module big_unmapped_ram(input clk, we, input [7:0] addr, input [63:0] din, output reg [63:0] dout);
+  reg [63:0] mem [0:255]; // 16,384 bits > 2048 max_flop_bits!
+  always @(posedge clk) begin
+    if (we) mem[addr] <= din;
+    dout <= mem[addr];
+  end
+endmodule
+EOF
+if "$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t22_big_unmapped_ram.v;
+  hierarchy -check -top big_unmapped_ram; proc; memory_collect;
+  phoenix_mem_guard -strict -max_flop_bits 2048 -report_json $TMP_DIR/t22_blocked.json;
+" >/dev/null 2>&1; then
+  echo "FAIL: phoenix_mem_guard -strict failed to block 16,384-bit unmapped flop explosion!"
+  exit 1
+fi
+
+# Semantic collision & init fingerprint distinctness + small deliberate flop RF + mapped hard SRAM macro + LEF/Lib/Verilog check
+cat > "$TMP_DIR/t22_mem_ok.v" <<'EOF'
+module mem_soc_ok(
+  input clk, ce_in, we_in, rf_we,
+  input [7:0] addr, input [7:0] wmask, input [63:0] wd,
+  input [3:0] rf_addr, input [7:0] rf_din,
+  output [63:0] sram_rd, output reg [7:0] rf_dout
+);
+  (* rw_collision = "old_data_read_first" *)
+  reg [7:0] tiny_rf [0:15]; // 128 bits <= 2048 -> deliberate flop storage
+  always @(posedge clk) begin
+    if (rf_we) tiny_rf[rf_addr] <= rf_din;
+    rf_dout <= tiny_rf[rf_addr];
+  end
+  sram_mock28_256x64m8_1rw u_sram (
+    .clk(clk), .ce_in(ce_in), .we_in(we_in),
+    .addr_in(addr), .wmask_in(wmask), .wd_in(wd), .rd_out(sram_rd),
+    .slp_in(1'b0), .dslp_in(1'b0), .sd_in(1'b0),
+    .ema_in(3'b011), .emaw_in(2'b01), .bisr_en_in(1'b0), .bisr_addr_in(8'd0)
+  );
+endmodule
+EOF
+
+cat > "$TMP_DIR/t22_col_new.v" <<'EOF'
+module mem_col_b(input clk, rf_we, input [3:0] rf_addr, input [7:0] rf_din, output reg [7:0] rf_dout);
+  (* rw_collision = "new_data_write_first" *)
+  reg [7:0] tiny_rf [0:15];
+  always @(posedge clk) begin
+    if (rf_we) tiny_rf[rf_addr] <= rf_din;
+    rf_dout <= rf_we ? rf_din : tiny_rf[rf_addr];
+  end
+endmodule
+EOF
+
+"$YOSYS_BIN" -q -p "
+  read_verilog -sv -lib $SRAM28_DIR/verilog/sram_mock28_256x64m8_1rw_blackbox.v;
+  read_verilog $TMP_DIR/t22_mem_ok.v;
+  hierarchy -check -top mem_soc_ok; proc; memory_collect;
+  phoenix_mem_guard -strict -max_flop_bits 2048 \
+    -check_macro sram_mock28_256x64m8_1rw \
+    -lef $SRAM28_DIR/lef/sram_mock28_256x64m8_1rw.lef \
+    -liberty $TMP_DIR/sram28_tt.lib \
+    -verilog $SRAM28_DIR/verilog/sram_mock28_256x64m8_1rw_blackbox.v \
+    -emit_ref_model $TMP_DIR/t22_ref_sram.v -ref_name ref_ram16x8 -ref_width 8 -ref_depth 16 -ref_byte 4 -ref_collision old_data \
+    -report_json $TMP_DIR/t22_mem_ok.json;
+"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t22_col_new.v;
+  hierarchy -check -top mem_col_b; proc; memory_collect;
+  phoenix_mem_guard -max_flop_bits 2048 -report_json $TMP_DIR/t22_col_new.json;
+"
+
+# MEM-06: Faulty memory byte-mask wrapper MUST be rejected by Yosys sequential equivalence check against emitted reference model!
+cat > "$TMP_DIR/t22_faulty_wrap.v" <<'EOF'
+module ref_ram16x8_bad (
+  input wire clk, input wire ce, input wire we,
+  input wire [3:0] addr, input wire [1:0] wmask,
+  input wire [7:0] wdata, output reg [7:0] rdata
+);
+  reg [7:0] mem [0:15];
+  always @(posedge clk) begin
+    if (ce) begin
+      rdata <= mem[addr];
+      if (we) begin
+        // BUG: swapped byte-enable lanes wmask[1] and wmask[0]!
+        if (wmask[1]) mem[addr][0 +: 4] <= wdata[0 +: 4];
+        if (wmask[0]) mem[addr][4 +: 4] <= wdata[4 +: 4];
+      end
+    end
+  end
+endmodule
+EOF
+if "$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t22_ref_sram.v $TMP_DIR/t22_faulty_wrap.v;
+  proc; memory; opt_clean;
+  equiv_make ref_ram16x8 ref_ram16x8_bad equiv_mem;
+  hierarchy -top equiv_mem;
+  equiv_simple -seq 3;
+  equiv_status -assert;
+" >/dev/null 2>&1; then
+  echo "FAIL: faulty byte-mask memory wrapper was NOT rejected by sequential equivalence!"
+  exit 1
+fi
+
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+td = pathlib.Path(sys.argv[1])
+cap = json.loads((td / "t22_cap.json").read_text())
+assert cap["passed"] is True and cap["fault_tests_passed"] is True, cap
+assert cap["scheduler"]["commit_order_deterministic"] is True and cap["scheduler"]["stale_proposals_rejected"] == 1, cap
+tiers = {t["tier"]: t for t in cap["scale_tiers"]}
+assert tiers["10k_repeated_tile"]["expanded_logic_cells"] == 10000, tiers
+assert tiers["100k_hetero_cluster"]["expanded_logic_cells"] == 100000, tiers
+assert tiers["1M_hierarchical_soc"]["expanded_logic_cells"] == 1000000, tiers
+assert tiers["1M_hierarchical_soc"]["expanded_macro_bits"] == 100 * 16384, tiers
+
+blk = json.loads((td / "t22_blocked.json").read_text())
+assert blk["passed"] is False and blk["summary"]["unmatched_blocked_memories_count"] == 1, blk
+mok = json.loads((td / "t22_mem_ok.json").read_text())
+assert mok["passed"] is True and mok["macro_view_consistency"]["consistent"] is True, mok
+assert mok["summary"]["mapped_macros_count"] == 1 and mok["summary"]["total_macro_bits"] == 16384, mok
+assert mok["summary"]["deliberate_flop_memories_count"] == 1 and mok["summary"]["total_deliberate_flop_bits"] == 128, mok
+
+mcol = json.loads((td / "t22_col_new.json").read_text())
+fp_old = [m["semantic_fingerprint"] for m in mok["memories"] if m["kind"] == "rtlil_mem"][0]
+fp_new = mcol["memories"][0]["semantic_fingerprint"]
+assert fp_old != fp_new, (fp_old, fp_new)
+print("  T22 PASS:", {
+    "scale_1M_cells": tiers["1M_hierarchical_soc"]["expanded_logic_cells"],
+    "scale_1M_macro_bits": tiers["1M_hierarchical_soc"]["expanded_macro_bits"],
+    "macro_lef_lib_v_consistent": True,
+    "flop_explosion_blocked": True,
+    "faulty_bmask_wrapper_rejected": True,
+})
+PY
+
+echo "[T23] Milestone M4 (TIM-01..12, PHY-01..12: phoenix_tim_service OpenSTA 3-corner + phoenix_phy_context)..."
+for c_pair in "ff:0p99v_m40c" "ss:0p81v_125c"; do
+  cn="${c_pair%%:*}"
+  csuf="${c_pair#*:}"
+  python3 - "$PDKS_ROOT/mock28/IP/STD_cell/mock28_stdcell_svt/liberty/mock28_stdcell_svt_${cn}_${csuf}.lib.gz" "$TMP_DIR/mock28_${cn}.lib" <<'PY'
+import gzip, pathlib, sys
+pathlib.Path(sys.argv[2]).write_bytes(gzip.decompress(pathlib.Path(sys.argv[1]).read_bytes()))
+PY
+done
+
+cat > "$TMP_DIR/t23_seq.v" <<'EOF'
+module tim_top(input clk, rst_n, input [7:0] a, input [7:0] b, output reg [7:0] y);
+  reg [7:0] r_a, r_b;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      r_a <= 8'd0;
+      r_b <= 8'd0;
+      y   <= 8'd0;
+    end else begin
+      r_a <= a;
+      r_b <= b;
+      y   <= (r_a + r_b) ^ {r_a[6:0], r_b[7]};
+    end
+  end
+endmodule
+EOF
+cat > "$TMP_DIR/t23.sdc" <<'EOF'
+create_clock -name clk -period 2.5 [get_ports clk]
+set_input_delay -clock clk 0.25 [get_ports a*]
+set_input_delay -clock clk 0.25 [get_ports b*]
+set_output_delay -clock clk 0.25 [get_ports y*]
+EOF
+cat > "$TMP_DIR/t23_bad_anchor.sdc" <<'EOF'
+create_clock -name clk -period 2.5 [get_ports clk]
+set_false_path -through [get_cells deleted_nonexistent_reg_42]
+EOF
+
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t23_seq.v;
+  synth -top tim_top -noabc;
+  dfflibmap -liberty $TMP_DIR/mock28_rvt.lib;
+  abc -liberty $TMP_DIR/mock28_rvt.lib -D 2500;
+  opt_clean -purge;
+  write_verilog -noattr $TMP_DIR/t23_mapped.v;
+  phoenix_tim_service -top tim_top -selftest -provider opensta \
+    -liberty $TMP_DIR/mock28_rvt.lib \
+    -liberty_min $TMP_DIR/mock28_ff.lib \
+    -liberty_max $TMP_DIR/mock28_ss.lib \
+    -sdc $TMP_DIR/t23.sdc -guard_sdc -eval_candidates \
+    -report_json $TMP_DIR/t23_tim.json;
+"
+
+# Verify -guard_sdc rejects orphan SDC anchor after cell optimization/deletion
+if "$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t23_mapped.v;
+  hierarchy -top tim_top;
+  phoenix_tim_service -top tim_top -provider fake -sdc $TMP_DIR/t23_bad_anchor.sdc -guard_sdc;
+" >/dev/null 2>&1; then
+  echo "FAIL: phoenix_tim_service -guard_sdc failed to block orphan deleted SDC anchor!"
+  exit 1
+fi
+
+# Build fresh phoenix.phy.context.v1 matching t23_mapped.v + 2 simulated CTS/filler instances and run phoenix_phy_context
+python3 - "$TMP_DIR" <<'PY'
+import hashlib, json, pathlib, re, sys
+td = pathlib.Path(sys.argv[1])
+nl_sha = hashlib.sha256((td / "t23_mapped.v").read_bytes()).hexdigest()
+lib_sha = hashlib.sha256((td / "mock28_rvt.lib").read_bytes()).hexdigest()
+sdc_sha = hashlib.sha256((td / "t23.sdc").read_bytes()).hexdigest()
+ntxt = (td / "t23_mapped.v").read_text()
+insts = []
+for m in re.finditer(r"(?m)^\s*([A-Za-z0-9_]+)\s+([^\s\(]+)\s*\(", ntxt):
+    kw = m.group(1)
+    if kw in {"module", "input", "output", "wire", "assign"}:
+        continue
+    insts.append({"inst": m.group(2).lstrip("\\"), "master": kw, "x_um": 10.0, "y_um": 12.0, "status": "PLACED"})
+insts.append({"inst": "clkbuf_0_clk", "master": "BUFX4_9TSVT", "x_um": 14.0, "y_um": 14.0, "status": "PLACED"})
+insts.append({"inst": "FILLER_0_0", "master": "FILL2_9TSVT", "x_um": 16.0, "y_um": 14.0, "status": "PLACED"})
+ctx = {
+    "schema": "phoenix.phy.context.v1",
+    "fidelity": "EXTRACTED_SPEF",
+    "netlist_sha256": nl_sha,
+    "liberty_sha256": lib_sha,
+    "sdc_sha256": sdc_sha,
+    "dbu_per_um": 1000.0,
+    "instances": insts,
+}
+(td / "t23_phy_ctx.json").write_text(json.dumps(ctx, indent=2))
+(td / "t23_shas.txt").write_text(f"{nl_sha}\n{lib_sha}\n{sdc_sha}\n")
+PY
+
+mapfile -t T23_SHAS < "$TMP_DIR/t23_shas.txt"
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t23_mapped.v;
+  hierarchy -top tim_top;
+  phoenix_phy_context -selftest_stale \
+    -context_json $TMP_DIR/t23_phy_ctx.json \
+    -expect_netlist_sha ${T23_SHAS[0]} \
+    -expect_lib_sha ${T23_SHAS[1]} \
+    -expect_sdc_sha ${T23_SHAS[2]} \
+    -predict_invalidation $TMP_DIR/t20_change_b.json \
+    -report_json $TMP_DIR/t23_phy.json;
+"
+
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+td = pathlib.Path(sys.argv[1])
+tim = json.loads((td / "t23_tim.json").read_text())
+assert tim["passed"] is True and tim["selftest"]["passed"] is True, tim
+sc = {s["scenario_id"]: s for s in tim["scenarios"]}
+assert set(sc.keys()) == {"nom_tt", "min_ff", "max_ss"}, sc
+assert all(s["status"] == "OK" and s["endpoints_checked"] >= 8 for s in sc.values()), sc
+assert sc["min_ff"]["wns_setup_ps"] > sc["max_ss"]["wns_setup_ps"], sc
+assert tim["candidate_pilot"]["executed"] is True and tim["candidate_pilot"]["active_design_unmutated"] is True, tim
+
+phy = json.loads((td / "t23_phy.json").read_text())
+assert phy["passed"] is True and phy["context_status"] == "FRESH_VALID", phy
+assert phy["selftest"]["stale_rejected_5_of_5"] is True and phy["selftest"]["surviving_net_name_rc_invalidated"] is True, phy
+assert phy["lineage_correspondence"]["logical_synthesis_cells_matched"] >= 10, phy
+assert phy["lineage_correspondence"]["physical_cts_resizer_filler_inserted"] == 2, phy
+pred = phy["report_only_invalidation_prediction"]
+assert pred["manifest_valid"] is True and pred["predicted_unchanged_units"] == 7 and pred["predicted_invalidated_units"] == 1, pred
+assert pred["odb_mutated"] is False and pred["physical_eco_enabled"] is False, pred
+print("  T23 PASS:", {
+    "opensta_wns_ps": {k: round(v["wns_setup_ps"], 2) for k, v in sc.items()},
+    "pilot_cone": f"{tim['candidate_pilot']['invalidated_cone_cells']}/{tim['candidate_pilot']['total_module_cells']}",
+    "lineage_matched": phy["lineage_correspondence"]["logical_synthesis_cells_matched"],
+    "pred_invalidation": f"{pred['predicted_invalidated_units']} rebuilt / {pred['predicted_unchanged_units']} reused (odb_mutated=False)",
+})
+PY
+
+echo "ALL 24/24 PHOENIX YOSYS-DEV TESTS (T0-T23) PASSED"

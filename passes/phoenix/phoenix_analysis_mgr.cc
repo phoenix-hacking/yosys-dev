@@ -764,6 +764,20 @@ struct PhoenixAnalysisPass : public Pass {
 		log("\n");
 	}
 
+	void on_shutdown() override {
+		auto &m = state_map();
+		RTLIL::Design *live_d = yosys_get_design();
+		if (live_d != nullptr) {
+			auto it = m.find(live_d);
+			if (it != m.end() && it->second && it->second->monitor) {
+				live_d->monitors.erase(it->second->monitor.get());
+				for (auto *mod : live_d->modules())
+					mod->monitors.erase(it->second->monitor.get());
+			}
+		}
+		m.clear();
+	}
+
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		bool do_install = false;
 		bool do_status = false;

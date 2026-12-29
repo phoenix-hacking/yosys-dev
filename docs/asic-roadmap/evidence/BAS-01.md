@@ -6,7 +6,7 @@
 - **Status:** `ACCEPTED`
 - **Commit / Tree Anchor:** Fork base `c47c00f8a95d1aa6b46964c88c7bbdff6160d6a7` (tree `05733eac3e26cceb86b2d9882ae6ec135c106334`) vs Pinned Stock Baseline `435977e97008578a4532da60e70f75b5e88d076d` (tree `619f1ede8b8fb31305838ed2593f0d06058f2c67`)
 - **Toolchain Lock Reference:** [`docs/asic-roadmap/locks/toolchain_lock_v1.json`](../locks/toolchain_lock_v1.json)
-- **Toolchain Lock Digest:** `4c99d2b985faabe78f6488a28aeae642fb73610b69fde48e290fadfa697b53b3`
+- **Toolchain Lock Digest:** `c9305b62b6e8ea4965775561009826cd57b22f135a6285c618b4d3d51a02495e`
 
 ## Exact Commands Run
 
@@ -21,7 +21,7 @@ git -C /tmp/yosys_stock_435977e97 submodule status
 - Baseline Yosys commit: `435977e97008578a4532da60e70f75b5e88d076d` (tree `619f1ede8b8fb31305838ed2593f0d06058f2c67`)
 - Baseline ABC gitlink: `a51bf4a7bb38ce06ea3a544b1463b40832213917`; slang: `e222e7dc0250231312f14c37d47404a49df00fe2`; sv-elab: `b6e440d6a2586b93c2a43da676c207c8c2a15778`
 - Fork Yosys commit: `c47c00f8a95d1aa6b46964c88c7bbdff6160d6a7` (tree `05733eac3e26cceb86b2d9882ae6ec135c106334`); ABC: `87a6f1a1462d9aea58216913bf98e21c67b91949`; slang: `42710c788ce76cd08ce2080773e0b8286c428a05`; sv-elab: `3f267e5e86bf843369d298fb36d8e35e671aa83b`
-- Toolchain lock JSON SHA-256: `4c99d2b985faabe78f6488a28aeae642fb73610b69fde48e290fadfa697b53b3`
+- Toolchain lock JSON SHA-256: `c9305b62b6e8ea4965775561009826cd57b22f135a6285c618b4d3d51a02495e`
 - Master M0/M1 metrics bundle (`docs/asic-roadmap/evidence/m0_m1_metrics_summary.json`): `11ffa0a641a76a99b3bb09c620c1c5eb94dce055b5b9a0c87b47d89d1ed45998`
 
 ## Measured Metrics & Outcomes

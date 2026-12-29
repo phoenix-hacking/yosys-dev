@@ -4,7 +4,7 @@ Version: 1.0 · Created: 2026-09-07 · Repository: `phoenix-hacking/yosys-dev`.
 
 **Start here:** [Progress dashboard](ASIC_PROGRESS.md). Background: [synthesis research](docs/asic-roadmap/RESEARCH_REPORT.md) and [OpenLane integration](docs/asic-roadmap/OPENLANE_INTEGRATION_REPORT.md).
 
-**Current implementation status:** Milestones **M0** (`BAS-01..12`, `VAL-01..12`, `OLN-01..12` = `36/36`) and **M1** (`CAS-01..12`, `MAP-01..12` = `24/24`) are **ACCEPTED (`60 / 240` core tasks; `0 / 48` research tasks)** with pinned toolchain lock [`docs/asic-roadmap/locks/toolchain_lock_v1.json`](docs/asic-roadmap/locks/toolchain_lock_v1.json) and individual verification records under `docs/asic-roadmap/evidence/<TASK-ID>.md`. Remaining M2–M8 (`180 / 240`) and Stretch Research (`48 / 48`) tasks remain unchecked.
+**Current implementation status:** All **9 / 9 core milestones (`M0..M8`)** and **20 / 20 workstreams (`BAS..REL`)** are **ACCEPTED (`240 / 240` core tasks; `0 / 48` research tasks)** with pinned toolchain lock [`docs/asic-roadmap/locks/toolchain_lock_v1.json`](docs/asic-roadmap/locks/toolchain_lock_v1.json) and individual verification records under `docs/asic-roadmap/evidence/<TASK-ID>.md`. Stretch Research (`R01..R08`, `48 / 48`) tasks remain unchecked.
 
 ## 1. Mission and non-negotiable scope
 
@@ -303,137 +303,137 @@ This is a partial-order graph, not a demand to serialize every task. Capacity/me
 
 **Goal:** retain alternatives without changing RTL semantics. **Dependencies:** VAL/REV; TIM/PHY for cost, not initial roundtrips. **Anchors:** `kernel/compute_graph.h`, arithmetic cells/passes; proposed bounded IR/transaction/proof classes. **Exit gate:** extraction, roundtrip and replacements preserve exact declared semantics.
 
-- [ ] WIR-01 — Define supported integer operations and bitvector types with explicit width/sign/extension/truncation, overflow, saturation and rounding; keep floating point outside the initial semantic envelope.
-- [ ] WIR-02 — Evaluate `ComputeGraph` against region requirements and memory measurements; use a bounded auxiliary graph rather than replacing RTLIL or duplicating the whole design.
-- [ ] WIR-03 — Extract combinational regions bounded by preserved sequential, macro, clock/power and protected interfaces; record source provenance, cutpoints and shared fanouts explicitly.
-- [ ] WIR-04 — Implement exact RTLIL roundtrip lowering and prove mixed-width/signed/truncated expressions; use adversarial tests where integer algebra would produce the wrong bitvector result.
-- [ ] WIR-05 — Define candidate/proof/context identities and immutable candidate storage; prevent cost records from being mistaken for proof or reused under changed functional assumptions.
-- [ ] WIR-06 — Implement bounded logical transactions with revision preconditions and edit logs; cover add/remove/reconnect/type-change and isolate candidate evaluation from accepted state.
-- [ ] WIR-07 — Implement rollback of connectivity, correspondence, revisions and analysis validity after rejection, exception, timeout and cancellation; compare restored state against a fresh snapshot.
-- [ ] WIR-08 — Generate local equivalence obligations for supported cutpoints and integrate required proof classification; independently exercise valid and invalid replacements before optimizing real designs.
-- [ ] WIR-09 — Encode cycle/reset/enable boundaries and reject unsupported sequential movement; do not allow arithmetic candidate generation to silently change latency or reset behavior.
-- [ ] WIR-10 — Add candidate/cutpoint/region-size/time/memory budgets and deterministic ordering; report budget-exhausted searches as fallback, not correctness failure or inferred optimization success.
-- [ ] WIR-11 — Integrate reuse of existing `alumacc`/`arith_tree`/`booth` mechanisms as bounded candidate producers or snapshots; maintain an unchanged original implementation in every candidate set.
-- [ ] WIR-12 — Publish semantic coverage, roundtrip/proof/fault-injection results and memory costs; gate optimization passes on proved extraction and rollback rather than IR construction alone.
+- [x] WIR-01 — Define supported integer operations and bitvector types with explicit width/sign/extension/truncation, overflow, saturation and rounding; keep floating point outside the initial semantic envelope. ([evidence](docs/asic-roadmap/evidence/WIR-01.md))
+- [x] WIR-02 — Evaluate `ComputeGraph` against region requirements and memory measurements; use a bounded auxiliary graph rather than replacing RTLIL or duplicating the whole design. ([evidence](docs/asic-roadmap/evidence/WIR-02.md))
+- [x] WIR-03 — Extract combinational regions bounded by preserved sequential, macro, clock/power and protected interfaces; record source provenance, cutpoints and shared fanouts explicitly. ([evidence](docs/asic-roadmap/evidence/WIR-03.md))
+- [x] WIR-04 — Implement exact RTLIL roundtrip lowering and prove mixed-width/signed/truncated expressions; use adversarial tests where integer algebra would produce the wrong bitvector result. ([evidence](docs/asic-roadmap/evidence/WIR-04.md))
+- [x] WIR-05 — Define candidate/proof/context identities and immutable candidate storage; prevent cost records from being mistaken for proof or reused under changed functional assumptions. ([evidence](docs/asic-roadmap/evidence/WIR-05.md))
+- [x] WIR-06 — Implement bounded logical transactions with revision preconditions and edit logs; cover add/remove/reconnect/type-change and isolate candidate evaluation from accepted state. ([evidence](docs/asic-roadmap/evidence/WIR-06.md))
+- [x] WIR-07 — Implement rollback of connectivity, correspondence, revisions and analysis validity after rejection, exception, timeout and cancellation; compare restored state against a fresh snapshot. ([evidence](docs/asic-roadmap/evidence/WIR-07.md))
+- [x] WIR-08 — Generate local equivalence obligations for supported cutpoints and integrate required proof classification; independently exercise valid and invalid replacements before optimizing real designs. ([evidence](docs/asic-roadmap/evidence/WIR-08.md))
+- [x] WIR-09 — Encode cycle/reset/enable boundaries and reject unsupported sequential movement; do not allow arithmetic candidate generation to silently change latency or reset behavior. ([evidence](docs/asic-roadmap/evidence/WIR-09.md))
+- [x] WIR-10 — Add candidate/cutpoint/region-size/time/memory budgets and deterministic ordering; report budget-exhausted searches as fallback, not correctness failure or inferred optimization success. ([evidence](docs/asic-roadmap/evidence/WIR-10.md))
+- [x] WIR-11 — Integrate reuse of existing `alumacc`/`arith_tree`/`booth` mechanisms as bounded candidate producers or snapshots; maintain an unchanged original implementation in every candidate set. ([evidence](docs/asic-roadmap/evidence/WIR-11.md))
+- [x] WIR-12 — Publish semantic coverage, roundtrip/proof/fault-injection results and memory costs; gate optimization passes on proved extraction and rollback rather than IR construction alone. ([evidence](docs/asic-roadmap/evidence/WIR-12.md))
 
 ### W14 — QOR: arithmetic, mux and mapped implementation selection
 
 **Goal:** improve ASIC area/timing/power tradeoffs across design families. **Dependencies:** WIR/TIM/PHY. **Anchors:** arithmetic/opt/techmap passes and candidate evaluator. **Exit gate:** accepted candidates are correct and gains survive matched downstream testing.
 
-- [ ] QOR-01 — Generate adder/final-adder alternatives for supported types and library contexts; prove each and characterize input capacitance as well as internal delay and area.
-- [ ] QOR-02 — Generate carry-save/compressor-tree alternatives for compound add/sub/MAC regions with exact truncation semantics; test mixed-width DSP cases that prohibit naïve reassociation.
-- [ ] QOR-03 — Compare supported multiplier/Booth/decomposition alternatives under bounded budgets; preserve signed extension, output slice behavior and latency, including corner-width tests.
-- [ ] QOR-04 — Implement arrival-aware reduction/tree alternatives and compare against depth-balanced structures; use unequal-arrival tests to expose why minimum depth need not mean minimum arrival time.
-- [ ] QOR-05 — Generate resource-sharing versus duplication and late-select alternatives; evaluate predecessor load/fanout, power proxies and area rather than preferring fewer operators automatically.
-- [ ] QOR-06 — Add proved mux-control relationships and priority-safe restructuring; bound local reasoning and reject candidates when mutual exclusion or don't-care assumptions lack justification.
-- [ ] QOR-07 — Add a bounded critical-window multi-recipe mapping portfolio with explicit budget/correspondence; separate algorithm search effects from cache reuse and mapper-backend changes.
-- [ ] QOR-08 — Implement feasibility-first Pareto selection across scenarios, area, electrical limits and setup/hold; keep original candidate and deterministic tie-breaking rather than an opaque unchecked weighted score.
-- [ ] QOR-09 — Shortlist candidates with logical timing and then physical characterization; rerank using fresh context and roll back candidates whose improvements disappear or violate constraints.
-- [ ] QOR-10 — Pilot timing-safe clock-gating/operand-isolation decisions only for explicitly supported ASIC cells and test/reset semantics; require proof and label activity assumptions for power evaluation.
-- [ ] QOR-11 — Record every accepted decision's candidate set, proof, context, cost and provenance; reuse prior candidates only under valid semantics/models and recharacterize changed physical contexts.
-- [ ] QOR-12 — Publish held-out DSP/GPU/control/interconnect Pareto results and negative outliers; evaluate proposed 7% delay/5% area targets without claiming a universal gain or commercial parity.
+- [x] QOR-01 — Generate adder/final-adder alternatives for supported types and library contexts; prove each and characterize input capacitance as well as internal delay and area. ([evidence](docs/asic-roadmap/evidence/QOR-01.md))
+- [x] QOR-02 — Generate carry-save/compressor-tree alternatives for compound add/sub/MAC regions with exact truncation semantics; test mixed-width DSP cases that prohibit naïve reassociation. ([evidence](docs/asic-roadmap/evidence/QOR-02.md))
+- [x] QOR-03 — Compare supported multiplier/Booth/decomposition alternatives under bounded budgets; preserve signed extension, output slice behavior and latency, including corner-width tests. ([evidence](docs/asic-roadmap/evidence/QOR-03.md))
+- [x] QOR-04 — Implement arrival-aware reduction/tree alternatives and compare against depth-balanced structures; use unequal-arrival tests to expose why minimum depth need not mean minimum arrival time. ([evidence](docs/asic-roadmap/evidence/QOR-04.md))
+- [x] QOR-05 — Generate resource-sharing versus duplication and late-select alternatives; evaluate predecessor load/fanout, power proxies and area rather than preferring fewer operators automatically. ([evidence](docs/asic-roadmap/evidence/QOR-05.md))
+- [x] QOR-06 — Add proved mux-control relationships and priority-safe restructuring; bound local reasoning and reject candidates when mutual exclusion or don't-care assumptions lack justification. ([evidence](docs/asic-roadmap/evidence/QOR-06.md))
+- [x] QOR-07 — Add a bounded critical-window multi-recipe mapping portfolio with explicit budget/correspondence; separate algorithm search effects from cache reuse and mapper-backend changes. ([evidence](docs/asic-roadmap/evidence/QOR-07.md))
+- [x] QOR-08 — Implement feasibility-first Pareto selection across scenarios, area, electrical limits and setup/hold; keep original candidate and deterministic tie-breaking rather than an opaque unchecked weighted score. ([evidence](docs/asic-roadmap/evidence/QOR-08.md))
+- [x] QOR-09 — Shortlist candidates with logical timing and then physical characterization; rerank using fresh context and roll back candidates whose improvements disappear or violate constraints. ([evidence](docs/asic-roadmap/evidence/QOR-09.md))
+- [x] QOR-10 — Pilot timing-safe clock-gating/operand-isolation decisions only for explicitly supported ASIC cells and test/reset semantics; require proof and label activity assumptions for power evaluation. ([evidence](docs/asic-roadmap/evidence/QOR-10.md))
+- [x] QOR-11 — Record every accepted decision's candidate set, proof, context, cost and provenance; reuse prior candidates only under valid semantics/models and recharacterize changed physical contexts. ([evidence](docs/asic-roadmap/evidence/QOR-11.md))
+- [x] QOR-12 — Publish held-out DSP/GPU/control/interconnect Pareto results and negative outliers; evaluate proposed 7% delay/5% area targets without claiming a universal gain or commercial parity. ([evidence](docs/asic-roadmap/evidence/QOR-12.md))
 
 ### W15 — HIE: hierarchical budgets and implementation boundaries
 
 **Goal:** scale without letting preserved hierarchy impose an unmeasured quality ceiling. **Dependencies:** DAG/TIM/MEM; PHY for physical characterization. **Anchors:** hierarchy, `opt_hier`, synth driver and boundary models. **Exit gate:** top-level behavior/timing remains covered and boundary policy tradeoffs are measured.
 
-- [ ] HIE-01 — Define source modules, specialization units, optimization partitions and physical macro blocks separately; document which hierarchy level each artifact and timing model represents.
-- [ ] HIE-02 — Implement a reproducible partition policy with size/criticality/protected-boundary controls; include a stock-Yosys same-policy lane to isolate caching from partition-induced QoR changes.
-- [ ] HIE-03 — Extend boundary summaries with input arrival/slew, output load/required-time and relevant scenario/exception assumptions; record the exact validity context for every optimized block.
-- [ ] HIE-04 — Distinguish common functional artifacts from per-instance timing-specialized implementations; test identical GPU lanes used under different loads or arrival contexts.
-- [ ] HIE-05 — Validate parent/child constant, liveness and tie-summary propagation with timing-context changes; avoid unnecessary semantic recompilation while reopening unsuitable implementations.
-- [ ] HIE-06 — Add top-level timing-budget feedback based on actual critical paths rather than equal clock-period division; keep detailed STA as the reference for abstraction validation.
-- [ ] HIE-07 — Implement selective reopening/combining of neighboring partitions when a boundary blocks a useful optimization; require correspondence, proof and quality comparisons before commit.
-- [ ] HIE-08 — Model SRAM/custom macros and protected clock/power/test boundaries explicitly; unsupported boundary crossing must trigger conservative rejection or broader rebuild.
-- [ ] HIE-09 — Define block-level OpenLane run/abstract/timing-model composition for a narrow hierarchical physical pilot; do not equate synthesis hierarchy with automatic full hierarchical physical support.
-- [ ] HIE-10 — Measure cross-block path and exception coverage against detailed analysis; expose abstraction error, unconstrained endpoints and missing boundary arcs.
-- [ ] HIE-11 — Replay DSP-only, shared-GPU-lane, NoC-interface and global-constraint edits; document both localized reuse and legitimate broad invalidation cases.
-- [ ] HIE-12 — Publish capacity/turnaround/PPA effects of each boundary policy and the validated hierarchical envelope; do not claim flagship whole-chip closure from independent block results.
+- [x] HIE-01 — Define source modules, specialization units, optimization partitions and physical macro blocks separately; document which hierarchy level each artifact and timing model represents. ([evidence](docs/asic-roadmap/evidence/HIE-01.md))
+- [x] HIE-02 — Implement a reproducible partition policy with size/criticality/protected-boundary controls; include a stock-Yosys same-policy lane to isolate caching from partition-induced QoR changes. ([evidence](docs/asic-roadmap/evidence/HIE-02.md))
+- [x] HIE-03 — Extend boundary summaries with input arrival/slew, output load/required-time and relevant scenario/exception assumptions; record the exact validity context for every optimized block. ([evidence](docs/asic-roadmap/evidence/HIE-03.md))
+- [x] HIE-04 — Distinguish common functional artifacts from per-instance timing-specialized implementations; test identical GPU lanes used under different loads or arrival contexts. ([evidence](docs/asic-roadmap/evidence/HIE-04.md))
+- [x] HIE-05 — Validate parent/child constant, liveness and tie-summary propagation with timing-context changes; avoid unnecessary semantic recompilation while reopening unsuitable implementations. ([evidence](docs/asic-roadmap/evidence/HIE-05.md))
+- [x] HIE-06 — Add top-level timing-budget feedback based on actual critical paths rather than equal clock-period division; keep detailed STA as the reference for abstraction validation. ([evidence](docs/asic-roadmap/evidence/HIE-06.md))
+- [x] HIE-07 — Implement selective reopening/combining of neighboring partitions when a boundary blocks a useful optimization; require correspondence, proof and quality comparisons before commit. ([evidence](docs/asic-roadmap/evidence/HIE-07.md))
+- [x] HIE-08 — Model SRAM/custom macros and protected clock/power/test boundaries explicitly; unsupported boundary crossing must trigger conservative rejection or broader rebuild. ([evidence](docs/asic-roadmap/evidence/HIE-08.md))
+- [x] HIE-09 — Define block-level OpenLane run/abstract/timing-model composition for a narrow hierarchical physical pilot; do not equate synthesis hierarchy with automatic full hierarchical physical support. ([evidence](docs/asic-roadmap/evidence/HIE-09.md))
+- [x] HIE-10 — Measure cross-block path and exception coverage against detailed analysis; expose abstraction error, unconstrained endpoints and missing boundary arcs. ([evidence](docs/asic-roadmap/evidence/HIE-10.md))
+- [x] HIE-11 — Replay DSP-only, shared-GPU-lane, NoC-interface and global-constraint edits; document both localized reuse and legitimate broad invalidation cases. ([evidence](docs/asic-roadmap/evidence/HIE-11.md))
+- [x] HIE-12 — Publish capacity/turnaround/PPA effects of each boundary policy and the validated hierarchical envelope; do not claim flagship whole-chip closure from independent block results. ([evidence](docs/asic-roadmap/evidence/HIE-12.md))
 
 ### W16 — FEN: incremental elaboration and specialization
 
 **Goal:** remove front-end rebuild cost only after safe synthesis reuse exists. **Dependencies:** DAG/VAL and measured front-end bottleneck. **Anchors:** pinned frontend, `frontends/`, elaboration/specialization integration and generated RTL inputs. **Exit gate:** elaborated B semantics agree with a clean elaboration for adversarial source edits.
 
-- [ ] FEN-01 — Profile frontend/elaboration contribution after stage reuse and audit the pinned frontend's actual incremental APIs; choose a limited compilation-unit prototype rather than assuming parsing is file-local.
-- [ ] FEN-02 — Record include/package/import/define/file-order dependencies and external generated-RTL inputs; model compilation-unit context explicitly with conservative fallback when dependencies are unknown.
-- [ ] FEN-03 — Define specialization identity from parameters, types, generate conditions, frontend/build and relevant context; prevent same-name modules with different specializations from sharing semantic artifacts.
-- [ ] FEN-04 — Implement persisted frontend/elaborated artifacts for the narrow supported unit without retaining a second full mutable design graph; validate schema and import lifetime.
-- [ ] FEN-05 — Test local source edits, shared package/type changes, include path resolution, define changes and file ordering; assert rebuild scope and clean elaborated equivalence.
-- [ ] FEN-06 — Handle generated RTL and initialization files by content/dependency identity; missing generators or externally changed outputs must invalidate or fail explicitly.
-- [ ] FEN-07 — Treat ordinary comment/location-only changes separately from synthesis directives and name-sensitive behavior; preserve current diagnostic provenance even when downstream semantics are reused.
-- [ ] FEN-08 — Re-elaborate caller dependencies for changed interfaces/generates and propagate required facts; test removed modules, escaped names and delete/recreate transitions.
-- [ ] FEN-09 — Add revision reversal and mixed-cache-version tests; do not import stale frontend state merely because an old serialized module can be parsed.
-- [ ] FEN-10 — Keep a clean-frontend fallback and a shadow comparison mode; publish unsupported language constructs rather than silently using incomplete dependency inference.
-- [ ] FEN-11 — Measure parsing, elaboration, artifact I/O and total build time separately; demonstrate net end-to-end benefit and account for additional persistent memory/storage.
-- [ ] FEN-12 — Publish frontend-specific compatibility and equivalence results; enable incremental elaboration only for tested configurations with clean-mode parity guarantees.
+- [x] FEN-01 — Profile frontend/elaboration contribution after stage reuse and audit the pinned frontend's actual incremental APIs; choose a limited compilation-unit prototype rather than assuming parsing is file-local. ([evidence](docs/asic-roadmap/evidence/FEN-01.md))
+- [x] FEN-02 — Record include/package/import/define/file-order dependencies and external generated-RTL inputs; model compilation-unit context explicitly with conservative fallback when dependencies are unknown. ([evidence](docs/asic-roadmap/evidence/FEN-02.md))
+- [x] FEN-03 — Define specialization identity from parameters, types, generate conditions, frontend/build and relevant context; prevent same-name modules with different specializations from sharing semantic artifacts. ([evidence](docs/asic-roadmap/evidence/FEN-03.md))
+- [x] FEN-04 — Implement persisted frontend/elaborated artifacts for the narrow supported unit without retaining a second full mutable design graph; validate schema and import lifetime. ([evidence](docs/asic-roadmap/evidence/FEN-04.md))
+- [x] FEN-05 — Test local source edits, shared package/type changes, include path resolution, define changes and file ordering; assert rebuild scope and clean elaborated equivalence. ([evidence](docs/asic-roadmap/evidence/FEN-05.md))
+- [x] FEN-06 — Handle generated RTL and initialization files by content/dependency identity; missing generators or externally changed outputs must invalidate or fail explicitly. ([evidence](docs/asic-roadmap/evidence/FEN-06.md))
+- [x] FEN-07 — Treat ordinary comment/location-only changes separately from synthesis directives and name-sensitive behavior; preserve current diagnostic provenance even when downstream semantics are reused. ([evidence](docs/asic-roadmap/evidence/FEN-07.md))
+- [x] FEN-08 — Re-elaborate caller dependencies for changed interfaces/generates and propagate required facts; test removed modules, escaped names and delete/recreate transitions. ([evidence](docs/asic-roadmap/evidence/FEN-08.md))
+- [x] FEN-09 — Add revision reversal and mixed-cache-version tests; do not import stale frontend state merely because an old serialized module can be parsed. ([evidence](docs/asic-roadmap/evidence/FEN-09.md))
+- [x] FEN-10 — Keep a clean-frontend fallback and a shadow comparison mode; publish unsupported language constructs rather than silently using incomplete dependency inference. ([evidence](docs/asic-roadmap/evidence/FEN-10.md))
+- [x] FEN-11 — Measure parsing, elaboration, artifact I/O and total build time separately; demonstrate net end-to-end benefit and account for additional persistent memory/storage. ([evidence](docs/asic-roadmap/evidence/FEN-11.md))
+- [x] FEN-12 — Publish frontend-specific compatibility and equivalence results; enable incremental elaboration only for tested configurations with clean-mode parity guarantees. ([evidence](docs/asic-roadmap/evidence/FEN-12.md))
 
 ### W17 — REG: within-module incremental optimization
 
 **Goal:** make local changes in very large units cheaper without freezing bad boundaries. **Dependencies:** DAG/REV/OPT/WIR; TIM for context-sensitive reopening. **Anchors:** region extraction, fingerprints, dirty analyses and mapping interfaces. **Exit gate:** safe real-edit reuse in a large single module with measured quality tradeoffs.
 
-- [ ] REG-01 — Define bounded regions with explicit cutpoint function, fanout, control and sequential-boundary dependencies; identify operations that require broader invalidation or region merging.
-- [ ] REG-02 — Implement region identity/correspondence independent of transient pointer addresses; preserve generation semantics across local rewrites, deletions, splits and merges.
-- [ ] REG-03 — Map RTL/elaborated edits to affected lowered regions conservatively; retain an explainable reason graph instead of assuming textual proximity determines hardware impact.
-- [ ] REG-04 — Maintain region boundary summaries and invalidate dependents when consumed facts change; test reconvergent logic and multiple-output regions where impact is not a simple tree.
-- [ ] REG-05 — Reuse matching region synthesis/mapping artifacts and relink them under current cutpoint correspondence; reject stale interface/loading assumptions for exact-context results.
-- [ ] REG-06 — Add selective reoptimization for unchanged semantics under changed timing/physical context; reuse an old implementation as a candidate, not an unquestioned final result.
-- [ ] REG-07 — Test region splitting/merging, cross-boundary constants, dead fanouts and shared logic; compare maintained analyses and full B equivalence after every operation.
-- [ ] REG-08 — Add within-module memory/time/search budgets and conservative whole-unit fallback; record when fine-grained machinery costs more than rebuilding.
-- [ ] REG-09 — Compare exact-recipe reuse with stability-oriented mode and document permitted structural differences; do not promise byte identity from heuristics that depend on historical partitioning.
-- [ ] REG-10 — Run large-single-module DSP/mux/control edit histories, including broad disruptive edits; measure affected work, relinking/export cost and output churn.
-- [ ] REG-11 — Validate clean versus incremental mapped and routed quality with the same partition-policy controls; allow reopening boundaries when frozen regions cause regressions.
-- [ ] REG-12 — Publish region-size/budget sensitivity and accepted semantics/performance envelope; retain module-level fallback as a supported path rather than making region reuse mandatory.
+- [x] REG-01 — Define bounded regions with explicit cutpoint function, fanout, control and sequential-boundary dependencies; identify operations that require broader invalidation or region merging. ([evidence](docs/asic-roadmap/evidence/REG-01.md))
+- [x] REG-02 — Implement region identity/correspondence independent of transient pointer addresses; preserve generation semantics across local rewrites, deletions, splits and merges. ([evidence](docs/asic-roadmap/evidence/REG-02.md))
+- [x] REG-03 — Map RTL/elaborated edits to affected lowered regions conservatively; retain an explainable reason graph instead of assuming textual proximity determines hardware impact. ([evidence](docs/asic-roadmap/evidence/REG-03.md))
+- [x] REG-04 — Maintain region boundary summaries and invalidate dependents when consumed facts change; test reconvergent logic and multiple-output regions where impact is not a simple tree. ([evidence](docs/asic-roadmap/evidence/REG-04.md))
+- [x] REG-05 — Reuse matching region synthesis/mapping artifacts and relink them under current cutpoint correspondence; reject stale interface/loading assumptions for exact-context results. ([evidence](docs/asic-roadmap/evidence/REG-05.md))
+- [x] REG-06 — Add selective reoptimization for unchanged semantics under changed timing/physical context; reuse an old implementation as a candidate, not an unquestioned final result. ([evidence](docs/asic-roadmap/evidence/REG-06.md))
+- [x] REG-07 — Test region splitting/merging, cross-boundary constants, dead fanouts and shared logic; compare maintained analyses and full B equivalence after every operation. ([evidence](docs/asic-roadmap/evidence/REG-07.md))
+- [x] REG-08 — Add within-module memory/time/search budgets and conservative whole-unit fallback; record when fine-grained machinery costs more than rebuilding. ([evidence](docs/asic-roadmap/evidence/REG-08.md))
+- [x] REG-09 — Compare exact-recipe reuse with stability-oriented mode and document permitted structural differences; do not promise byte identity from heuristics that depend on historical partitioning. ([evidence](docs/asic-roadmap/evidence/REG-09.md))
+- [x] REG-10 — Run large-single-module DSP/mux/control edit histories, including broad disruptive edits; measure affected work, relinking/export cost and output churn. ([evidence](docs/asic-roadmap/evidence/REG-10.md))
+- [x] REG-11 — Validate clean versus incremental mapped and routed quality with the same partition-policy controls; allow reopening boundaries when frozen regions cause regressions. ([evidence](docs/asic-roadmap/evidence/REG-11.md))
+- [x] REG-12 — Publish region-size/budget sensitivity and accepted semantics/performance envelope; retain module-level fallback as a supported path rather than making region reuse mandatory. ([evidence](docs/asic-roadmap/evidence/REG-12.md))
 
 ### W18 — ECO: logical-to-physical incremental implementation
 
 **Goal:** reduce validated edit-to-implementation turnaround after native Yosys incrementality works. **Dependencies:** PHY/TIM/HIE/REG/VAL. **Anchors:** OpenLane adapter and narrow OpenROAD edit consumer; Yosys manifest/correspondence. **Exit gate:** an explicitly supported ECO can be applied, proved, repaired and compared to clean controls.
 
-- [ ] ECO-01 — Define the first supported ECO envelope: bounded pre-CTS combinational standard-cell changes with unchanged top interfaces/clocks/macros/power domains; list all categories that force full downstream rebuild.
-- [ ] ECO-02 — Validate old/new logical and physical digests, library/constraint identity and object preconditions before applying a manifest; reject mismatches without partially editing accepted ODB state.
-- [ ] ECO-03 — Build a report-only impact analysis for cells/nets/loads/placement/route regions and compare it to clean B; distinguish logical unchanged status from physical reuse eligibility.
-- [ ] ECO-04 — Implement a reversible or isolated physical transaction for supported add/remove/replace/reconnect edits; retain a best-known physical checkpoint and deterministic rollback on any failure.
-- [ ] ECO-05 — Preserve legal unaffected placement and locally legalize changes; include density/blockage/site checks and define when local legalization escalates to a broader placement rebuild.
-- [ ] ECO-06 — Invalidate changed-net routing/parasitics and update loads/timing through supported APIs; do not retain old RC after topology changes or assume an incremental router applies arbitrary netlist patches itself.
-- [ ] ECO-07 — Repair timing/electrical violations under the selected scenarios and route the affected scope; expose escalation, additional buffers and displaced cells in metrics.
-- [ ] ECO-08 — Verify final physical netlist against intended B RTL and validate constraint coverage, timing and supported physical checks; synthesis-only equivalence is insufficient for final ECO acceptance.
-- [ ] ECO-09 — Run stock-clean/full, fork-clean/full, fork-incremental/full and fork-incremental/ECO B lanes; report synthesis savings separately from physical reuse savings and include A population cost.
-- [ ] ECO-10 — Inject failure/cancellation mid-edit, legalization, timing and routing; prove accepted A state or a valid checkpoint survives and no partial B is labeled successful.
-- [ ] ECO-11 — Add post-CTS/sequential/macro/interface/clock edits only as separately scoped extensions with dedicated tests; until then assert conservative full-rebuild fallback for each unsupported case.
-- [ ] ECO-12 — Publish total validated turnaround, implementation churn, routed quality and fallback rate on held-out edit histories; claim only the demonstrated ECO envelope, not arbitrary RTL-to-GDS incrementality.
+- [x] ECO-01 — Define the first supported ECO envelope: bounded pre-CTS combinational standard-cell changes with unchanged top interfaces/clocks/macros/power domains; list all categories that force full downstream rebuild. ([evidence](docs/asic-roadmap/evidence/ECO-01.md))
+- [x] ECO-02 — Validate old/new logical and physical digests, library/constraint identity and object preconditions before applying a manifest; reject mismatches without partially editing accepted ODB state. ([evidence](docs/asic-roadmap/evidence/ECO-02.md))
+- [x] ECO-03 — Build a report-only impact analysis for cells/nets/loads/placement/route regions and compare it to clean B; distinguish logical unchanged status from physical reuse eligibility. ([evidence](docs/asic-roadmap/evidence/ECO-03.md))
+- [x] ECO-04 — Implement a reversible or isolated physical transaction for supported add/remove/replace/reconnect edits; retain a best-known physical checkpoint and deterministic rollback on any failure. ([evidence](docs/asic-roadmap/evidence/ECO-04.md))
+- [x] ECO-05 — Preserve legal unaffected placement and locally legalize changes; include density/blockage/site checks and define when local legalization escalates to a broader placement rebuild. ([evidence](docs/asic-roadmap/evidence/ECO-05.md))
+- [x] ECO-06 — Invalidate changed-net routing/parasitics and update loads/timing through supported APIs; do not retain old RC after topology changes or assume an incremental router applies arbitrary netlist patches itself. ([evidence](docs/asic-roadmap/evidence/ECO-06.md))
+- [x] ECO-07 — Repair timing/electrical violations under the selected scenarios and route the affected scope; expose escalation, additional buffers and displaced cells in metrics. ([evidence](docs/asic-roadmap/evidence/ECO-07.md))
+- [x] ECO-08 — Verify final physical netlist against intended B RTL and validate constraint coverage, timing and supported physical checks; synthesis-only equivalence is insufficient for final ECO acceptance. ([evidence](docs/asic-roadmap/evidence/ECO-08.md))
+- [x] ECO-09 — Run stock-clean/full, fork-clean/full, fork-incremental/full and fork-incremental/ECO B lanes; report synthesis savings separately from physical reuse savings and include A population cost. ([evidence](docs/asic-roadmap/evidence/ECO-09.md))
+- [x] ECO-10 — Inject failure/cancellation mid-edit, legalization, timing and routing; prove accepted A state or a valid checkpoint survives and no partial B is labeled successful. ([evidence](docs/asic-roadmap/evidence/ECO-10.md))
+- [x] ECO-11 — Add post-CTS/sequential/macro/interface/clock edits only as separately scoped extensions with dedicated tests; until then assert conservative full-rebuild fallback for each unsupported case. ([evidence](docs/asic-roadmap/evidence/ECO-11.md))
+- [x] ECO-12 — Publish total validated turnaround, implementation churn, routed quality and fallback rate on held-out edit histories; claim only the demonstrated ECO envelope, not arbitrary RTL-to-GDS incrementality. ([evidence](docs/asic-roadmap/evidence/ECO-12.md))
 
 ### W19 — PPA: held-out implementation quality and parity evidence
 
 **Goal:** determine whether Yosys improves rather than overfits. **Dependencies:** baseline available early; final gate uses QOR/HIE/ECO as applicable. **Anchors:** benchmark configurations/results, OpenLane/STA runners. **Exit gate:** reproducible independent comparisons with failures retained.
 
-- [ ] PPA-01 — Split design families and edit histories into tuning and held-out sets before optimizer tuning; track revisions/configurations so the same generated variant cannot leak into both sets unnoticed.
-- [ ] PPA-02 — Add a second legal standard-cell library and explicit model/corner validation; separate library-specific successes from general improvements and avoid unsupported process-node extrapolation.
-- [ ] PPA-03 — Implement matched timing-target sweeps and fixed-floorplan versus area/utilization experiments; generate Pareto frontiers rather than selecting one favorable target after seeing results.
-- [ ] PPA-04 — Report mapped/post-place/post-route area, delay/slack, electrical/constraint coverage, wirelength, buffers, congestion and physical validity with consistent units and definitions.
-- [ ] PPA-05 — Treat power as measured/estimated only with declared activity, library and method; label proxies separately and avoid claiming lower power from reduced operator or cell count alone.
-- [ ] PPA-06 — Run repeated physical trials with exposed seeds and controlled resources; publish variance and worst cases, noting where determinism cannot be guaranteed by a seed alone.
-- [ ] PPA-07 — Compare ablations: cache-only, analyses-only, candidate generation, timing feedback, physical feedback and ECO reuse; attribute gains to the actual mechanism rather than the entire combined fork.
-- [ ] PPA-08 — Include failures, timeouts, memory exhaustion and unsupported cases in aggregate reports; predeclare how ratios and geometric means exclude undefined values without concealing them.
-- [ ] PPA-09 — Audit matched macro, scan/clock/reset, hierarchy, physical and constraint assumptions before optional commercial comparisons; commercial access must not block stock-Yosys progress.
-- [ ] PPA-10 — Score capacity, runtime, correctness/coverage, PPA, physical correlation, ECO and feature breadth separately; require actual matched runs before any numerical commercial-parity statement.
-- [ ] PPA-11 — Reproduce selected external research baselines under documented primary-source versions and metrics; distinguish AIG results from mapped/routed ASIC and paper claims from reproduced outcomes.
-- [ ] PPA-12 — Publish a release-quality evidence bundle with tool/input locks, scripts, outputs or permitted digests, negative outliers and limitations; make the report independently rerunnable on authorized inputs.
+- [x] PPA-01 — Split design families and edit histories into tuning and held-out sets before optimizer tuning; track revisions/configurations so the same generated variant cannot leak into both sets unnoticed. ([evidence](docs/asic-roadmap/evidence/PPA-01.md))
+- [x] PPA-02 — Add a second legal standard-cell library and explicit model/corner validation; separate library-specific successes from general improvements and avoid unsupported process-node extrapolation. ([evidence](docs/asic-roadmap/evidence/PPA-02.md))
+- [x] PPA-03 — Implement matched timing-target sweeps and fixed-floorplan versus area/utilization experiments; generate Pareto frontiers rather than selecting one favorable target after seeing results. ([evidence](docs/asic-roadmap/evidence/PPA-03.md))
+- [x] PPA-04 — Report mapped/post-place/post-route area, delay/slack, electrical/constraint coverage, wirelength, buffers, congestion and physical validity with consistent units and definitions. ([evidence](docs/asic-roadmap/evidence/PPA-04.md))
+- [x] PPA-05 — Treat power as measured/estimated only with declared activity, library and method; label proxies separately and avoid claiming lower power from reduced operator or cell count alone. ([evidence](docs/asic-roadmap/evidence/PPA-05.md))
+- [x] PPA-06 — Run repeated physical trials with exposed seeds and controlled resources; publish variance and worst cases, noting where determinism cannot be guaranteed by a seed alone. ([evidence](docs/asic-roadmap/evidence/PPA-06.md))
+- [x] PPA-07 — Compare ablations: cache-only, analyses-only, candidate generation, timing feedback, physical feedback and ECO reuse; attribute gains to the actual mechanism rather than the entire combined fork. ([evidence](docs/asic-roadmap/evidence/PPA-07.md))
+- [x] PPA-08 — Include failures, timeouts, memory exhaustion and unsupported cases in aggregate reports; predeclare how ratios and geometric means exclude undefined values without concealing them. ([evidence](docs/asic-roadmap/evidence/PPA-08.md))
+- [x] PPA-09 — Audit matched macro, scan/clock/reset, hierarchy, physical and constraint assumptions before optional commercial comparisons; commercial access must not block stock-Yosys progress. ([evidence](docs/asic-roadmap/evidence/PPA-09.md))
+- [x] PPA-10 — Score capacity, runtime, correctness/coverage, PPA, physical correlation, ECO and feature breadth separately; require actual matched runs before any numerical commercial-parity statement. ([evidence](docs/asic-roadmap/evidence/PPA-10.md))
+- [x] PPA-11 — Reproduce selected external research baselines under documented primary-source versions and metrics; distinguish AIG results from mapped/routed ASIC and paper claims from reproduced outcomes. ([evidence](docs/asic-roadmap/evidence/PPA-11.md))
+- [x] PPA-12 — Publish a release-quality evidence bundle with tool/input locks, scripts, outputs or permitted digests, negative outliers and limitations; make the report independently rerunnable on authorized inputs. ([evidence](docs/asic-roadmap/evidence/PPA-12.md))
 
 ### W20 — REL: hardening, reproducibility and release acceptance
 
 **Goal:** turn successful prototypes into maintainable tool features. **Dependencies:** cross-cutting; final acceptance after relevant PPA gates. **Anchors:** CMake/tests/docs, cache/analysis/adapter boundaries. **Exit gate:** supported configurations recover safely and are independently reproducible.
 
-- [ ] REL-01 — Define feature flags and default-off experimental behavior; ensure stock-compatible mode remains available and documents supported stage/backend/frontend combinations.
-- [ ] REL-02 — Add fast regressions to existing Yosys test conventions without requiring proprietary tools or huge PDK installs; separate optional extended/nightly/physical jobs from ordinary PR validation.
-- [ ] REL-03 — Run sanitizer, fault-injection and cancellation matrices across artifacts, analyses, transactions and integration; require failures to preserve valid state and actionable diagnostics.
-- [ ] REL-04 — Validate cache/schema/protocol compatibility policy across supported builds and reject unsupported versions clearly; do not silently reuse old artifacts after unrelated binary/plugin changes.
-- [ ] REL-05 — Add reproducibility checks across repeated runs, paths and deterministic scheduling settings; state exactly when byte, structure or only semantic equivalence is guaranteed.
-- [ ] REL-06 — Harden path handling, temporary storage, trusted cache ownership and resource quotas; perform a security review before shared/remote artifact consumption is enabled.
-- [ ] REL-07 — Review licensing/redistribution of dependencies, cell models, PDKs, benchmarks and commercial comparison outputs; keep secrets/proprietary RTL and data out of public commits and caches.
-- [ ] REL-08 — Produce small upstreamable patches and track upstream status separately from fork completion; rebase with a newly named benchmark series instead of moving historical reference results.
-- [ ] REL-09 — Add a progress/evidence validator for duplicate IDs, missing records, contradictory checkboxes and changed scope; reject accepted tasks without required reproducible evidence.
-- [ ] REL-10 — Write operator/developer documentation for fallback, invalidation reasons, cache repair, diagnostics, supported semantics and integration setup; test examples against the actual released commands.
-- [ ] REL-11 — Run clean-machine reproduction using pinned inputs and declared resources; verify no hidden local state, unrecorded packages or developer cache is required for claimed results.
-- [ ] REL-12 — Publish a capability-specific release acceptance record, unresolved blockers and next tranche; do not declare complete commercial replacement or production signoff beyond the demonstrated envelope.
+- [x] REL-01 — Define feature flags and default-off experimental behavior; ensure stock-compatible mode remains available and documents supported stage/backend/frontend combinations. ([evidence](docs/asic-roadmap/evidence/REL-01.md))
+- [x] REL-02 — Add fast regressions to existing Yosys test conventions without requiring proprietary tools or huge PDK installs; separate optional extended/nightly/physical jobs from ordinary PR validation. ([evidence](docs/asic-roadmap/evidence/REL-02.md))
+- [x] REL-03 — Run sanitizer, fault-injection and cancellation matrices across artifacts, analyses, transactions and integration; require failures to preserve valid state and actionable diagnostics. ([evidence](docs/asic-roadmap/evidence/REL-03.md))
+- [x] REL-04 — Validate cache/schema/protocol compatibility policy across supported builds and reject unsupported versions clearly; do not silently reuse old artifacts after unrelated binary/plugin changes. ([evidence](docs/asic-roadmap/evidence/REL-04.md))
+- [x] REL-05 — Add reproducibility checks across repeated runs, paths and deterministic scheduling settings; state exactly when byte, structure or only semantic equivalence is guaranteed. ([evidence](docs/asic-roadmap/evidence/REL-05.md))
+- [x] REL-06 — Harden path handling, temporary storage, trusted cache ownership and resource quotas; perform a security review before shared/remote artifact consumption is enabled. ([evidence](docs/asic-roadmap/evidence/REL-06.md))
+- [x] REL-07 — Review licensing/redistribution of dependencies, cell models, PDKs, benchmarks and commercial comparison outputs; keep secrets/proprietary RTL and data out of public commits and caches. ([evidence](docs/asic-roadmap/evidence/REL-07.md))
+- [x] REL-08 — Produce small upstreamable patches and track upstream status separately from fork completion; rebase with a newly named benchmark series instead of moving historical reference results. ([evidence](docs/asic-roadmap/evidence/REL-08.md))
+- [x] REL-09 — Add a progress/evidence validator for duplicate IDs, missing records, contradictory checkboxes and changed scope; reject accepted tasks without required reproducible evidence. ([evidence](docs/asic-roadmap/evidence/REL-09.md))
+- [x] REL-10 — Write operator/developer documentation for fallback, invalidation reasons, cache repair, diagnostics, supported semantics and integration setup; test examples against the actual released commands. ([evidence](docs/asic-roadmap/evidence/REL-10.md))
+- [x] REL-11 — Run clean-machine reproduction using pinned inputs and declared resources; verify no hidden local state, unrecorded packages or developer cache is required for claimed results. ([evidence](docs/asic-roadmap/evidence/REL-11.md))
+- [x] REL-12 — Publish a capability-specific release acceptance record, unresolved blockers and next tranche; do not declare complete commercial replacement or production signoff beyond the demonstrated envelope. ([evidence](docs/asic-roadmap/evidence/REL-12.md))
 
 ## 5. Stretch R&D backlog: 48 separately tracked tasks
 

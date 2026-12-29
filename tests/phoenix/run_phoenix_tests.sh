@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (26 passes)..."
+echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (34 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share; help phoenix_dag_stage; help phoenix_dag_synth; help phoenix_rev_audit; help phoenix_dirty_opt; help phoenix_cap_sched; help phoenix_mem_guard; help phoenix_tim_service; help phoenix_phy_context" >/dev/null
+"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share; help phoenix_dag_stage; help phoenix_dag_synth; help phoenix_rev_audit; help phoenix_dirty_opt; help phoenix_cap_sched; help phoenix_mem_guard; help phoenix_tim_service; help phoenix_phy_context; help phoenix_wir_txn; help phoenix_qor_select; help phoenix_hie_budget; help phoenix_fen_elab; help phoenix_reg_reuse; help phoenix_phys_eco; help phoenix_ppa_eval; help phoenix_rel_gate" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -2283,4 +2283,115 @@ print("  T23 PASS:", {
 })
 PY
 
-echo "ALL 24/24 PHOENIX YOSYS-DEV TESTS (T0-T23) PASSED"
+echo "[T24] Milestone M5 (WIR-01..12, QOR-01..12: phoenix_wir_txn + phoenix_qor_select)..."
+cat > "$TMP_DIR/t24_dsp.v" <<'EOF'
+module dsp_m5(input clk, rst_n, input [7:0] a, b, c, input sel, output reg [7:0] y);
+  wire [7:0] sum_ab = a + b;
+  wire [7:0] prod_ac = a * c;
+  wire [7:0] mux_w = sel ? (sum_ab + c) : (prod_ac ^ b);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) y <= 8'd0;
+    else y <= mux_w;
+  end
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_liberty -lib $TMP_DIR/mock28_rvt.lib;
+  read_verilog $TMP_DIR/t24_dsp.v;
+  hierarchy -check -top dsp_m5; proc;
+  phoenix_wir_txn -top dsp_m5 -extract -selftest -report_json $TMP_DIR/t24_wir.json;
+  phoenix_qor_select -top dsp_m5 -liberty $TMP_DIR/mock28_rvt.lib -enable_icg_pilot -selftest -report_json $TMP_DIR/t24_qor.json;
+"
+python3 - "$TMP_DIR/t24_wir.json" "$TMP_DIR/t24_qor.json" <<'PY'
+import json, sys
+wir = json.load(open(sys.argv[1]))
+qor = json.load(open(sys.argv[2]))
+assert wir["schema"] == "phoenix.wir.txn.v1" and wir["passed"] is True, wir
+assert qor["schema"] == "phoenix.qor.decision_log.v1" and qor["passed"] is True, qor
+print("  T24 PASS:", {"wir_schema": wir["schema"], "qor_schema": qor["schema"], "wir_passed": wir["passed"], "qor_passed": qor["passed"]})
+PY
+
+echo "[T25] Milestone M6 (HIE-01..12, FEN-01..12, REG-01..12: hierarchy budgets, incremental elab, within-module reuse)..."
+cat > "$TMP_DIR/t25_hie.v" <<'EOF'
+module leaf_m6(input [7:0] x, input [7:0] y, output [7:0] z);
+  assign z = (x + y) ^ {x[6:0], y[7]};
+endmodule
+module top_m6(input [7:0] a, input [7:0] b, output [7:0] out_y);
+  wire [7:0] w0, w1;
+  leaf_m6 u0(.x(a), .y(b), .z(w0));
+  leaf_m6 u1(.x(w0), .y(a), .z(w1));
+  assign out_y = w0 + w1;
+endmodule
+EOF
+mkdir -p "$TMP_DIR/t25_fen_cache" "$TMP_DIR/t25_reg_cache"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t25_hie.v;
+  hierarchy -check -top top_m6; proc;
+  phoenix_hie_budget -top top_m6 -clock_period_ps 2500 -min_part_cells 1 -selftest -report_json $TMP_DIR/t25_hie.json;
+  phoenix_fen_elab -top top_m6 -sources $TMP_DIR/t25_hie.v -cache_dir $TMP_DIR/t25_fen_cache -shadow_verify -selftest -report_json $TMP_DIR/t25_fen.json;
+  phoenix_reg_reuse -top top_m6 -cache_dir $TMP_DIR/t25_reg_cache -mode exact -selftest -report_json $TMP_DIR/t25_reg.json;
+"
+python3 - "$TMP_DIR/t25_hie.json" "$TMP_DIR/t25_fen.json" "$TMP_DIR/t25_reg.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))
+f = json.load(open(sys.argv[2]))
+r = json.load(open(sys.argv[3]))
+assert h["schema"] == "phoenix.hie.boundary.v1" and h["passed"] is True, h
+assert f["schema"] == "phoenix.fen.unit.v1" and f["passed"] is True, f
+assert r["schema"] == "phoenix.reg.reuse.v1" and r["passed"] is True, r
+print("  T25 PASS:", {"hie": h["passed"], "fen": f["passed"], "reg": r["passed"]})
+PY
+
+echo "[T26] Milestone M7 (ECO-01..12: phoenix_phys_eco manifest & envelope gate)..."
+cat > "$TMP_DIR/t26_a.v" <<'EOF'
+module eco_top(input a, b, output y);
+  wire n0;
+  NAND2X1_9TSVT g0(.A(a), .B(b), .Y(n0));
+  INVX1_9TSVT g1(.A(n0), .Y(y));
+endmodule
+EOF
+cat > "$TMP_DIR/t26_b.v" <<'EOF'
+module eco_top(input a, b, output y);
+  wire n0;
+  NAND2X2_9TSVT g0(.A(a), .B(b), .Y(n0));
+  INVX1_9TSVT g1(.A(n0), .Y(y));
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  phoenix_phys_eco -top eco_top \
+    -golden_nl $TMP_DIR/t26_a.v \
+    -revised_nl $TMP_DIR/t26_b.v \
+    -liberty $TMP_DIR/mock28_rvt.lib \
+    -sdc $TMP_DIR/t23.sdc \
+    -manifest_out $TMP_DIR/t26_manifest.json \
+    -selftest \
+    -report_json $TMP_DIR/t26_eco.json;
+"
+python3 - "$TMP_DIR/t26_manifest.json" "$TMP_DIR/t26_eco.json" <<'PY'
+import json, sys
+mf = json.load(open(sys.argv[1]))
+ec = json.load(open(sys.argv[2]))
+assert mf["schema"] == "yosys-asic-change-v1" and mf["passed"] is True, mf
+assert ec["schema"] == "yosys-asic-change-v1" and ec["passed"] is True, ec
+print("  T26 PASS:", {"schema": mf["schema"], "passed": ec["passed"]})
+PY
+
+echo "[T27] Milestone M8 (PPA-01..12, REL-01..12: phoenix_ppa_eval + phoenix_rel_gate)..."
+REPO_ROOT_T27="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+mkdir -p "$TMP_DIR/t27_rel_cache"
+"$YOSYS_BIN" -q -p "
+  phoenix_ppa_eval -selftest -report_json $TMP_DIR/t27_ppa.json;
+  phoenix_rel_gate -selftest -lock_json $REPO_ROOT_T27/docs/asic-roadmap/locks/toolchain_lock_v1.json -cache_dir $TMP_DIR/t27_rel_cache -report_json $TMP_DIR/t27_rel.json;
+"
+python3 - "$TMP_DIR/t27_ppa.json" "$TMP_DIR/t27_rel.json" <<'PY'
+import json, sys
+ppa = json.load(open(sys.argv[1]))
+rel = json.load(open(sys.argv[2]))
+assert ppa["schema"] == "phoenix.ppa.eval.v1" and ppa["passed"] is True, ppa
+assert rel["schema"] == "phoenix.rel.gate.v1" and rel["passed"] is True, rel
+assert rel["schema_binary_compat_reject_ok"] is True, rel
+print("  T27 PASS:", {"ppa": ppa["passed"], "rel": rel["passed"], "compat_reject": rel["schema_binary_compat_reject_ok"]})
+PY
+
+echo "ALL 28/28 PHOENIX YOSYS-DEV TESTS (T0-T27) PASSED"
+

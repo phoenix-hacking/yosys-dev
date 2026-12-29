@@ -731,3 +731,539 @@ class PhoenixPhysicalFlow(SequentialFlow):
         Checker.SetupViolations,
         Checker.HoldViolations,
     ]
+
+
+def _eco_generate_sim_models(liberty_text: str, netlist_text: str) -> str:
+    """Emit exact behavioral Verilog models (comb + async clear/preset FFs) for cells used in netlist_text."""
+    kw = {"module", "endmodule", "input", "output", "inout", "wire", "reg", "assign"}
+    used = set(re.findall(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:_|\w|\\)", netlist_text)) - kw
+
+    def _conv(expr: str) -> str:
+        e = expr.strip()
+        e = e.replace("'", "") if e in ("0", "1") else e
+        e = re.sub(r"([A-Za-z0-9_]+)\s*'", r"(~\1)", e)
+        for _ in range(4):
+            e = re.sub(r"([A-Za-z0-9_)])\s+([A-Za-z_(~!])", r"\1 & \2", e)
+        e = e.replace("*", "&").replace("+", "|").replace("!", "~")
+        e = re.sub(r"\b1\b", "1'b1", e)
+        e = re.sub(r"\b0\b", "1'b0", e)
+        return e
+
+    mods: list[str] = []
+    for m in re.finditer(r'(?m)^  cell\s*\(\s*"?([^"\s)]+)"?\s*\)\s*\{', liberty_text):
+        cname = m.group(1)
+        if cname not in used:
+            continue
+        depth, pos = 1, m.end()
+        while pos < len(liberty_text) and depth > 0:
+            if liberty_text[pos] == "{":
+                depth += 1
+            elif liberty_text[pos] == "}":
+                depth -= 1
+            pos += 1
+        body = liberty_text[m.end():pos - 1]
+        inputs: list[str] = []
+        outputs: list[str] = []
+        assigns: list[str] = []
+        m_ff = re.search(r"\bff\s*\(\s*\"?([^\",\s)]+)\"?\s*,\s*\"?([^\"\s)]+)\"?\s*\)\s*\{([^}]*)\}", body, re.S)
+        is_ff = m_ff is not None
+        iq_name, iqn_name = ("IQ", "IQN")
+        clk_pin, clk_neg = None, False
+        next_state, clr_expr, pre_expr = None, None, None
+        if m_ff:
+            iq_name, iqn_name, fb = m_ff.group(1), m_ff.group(2), m_ff.group(3)
+            mc = re.search(r'clocked_on\s*:\s*"([^"]+)"', fb)
+            mn = re.search(r'next_state\s*:\s*"([^"]+)"', fb)
+            mcl = re.search(r'clear\s*:\s*"([^"]+)"', fb)
+            mpr = re.search(r'preset\s*:\s*"([^"]+)"', fb)
+            if mc:
+                raw_c = mc.group(1).strip()
+                clk_neg = raw_c.startswith(("!", "~")) or raw_c.endswith("'")
+                clk_pin = raw_c.lstrip("!~").rstrip("'").strip()
+            if mn:
+                next_state = _conv(mn.group(1))
+            if mcl:
+                clr_expr = _conv(mcl.group(1))
+            if mpr:
+                pre_expr = _conv(mpr.group(1))
+        for pm in re.finditer(r'\bpin\s*\(\s*"?([^"\s)]+)"?\s*\)\s*\{', body):
+            pname = pm.group(1)
+            d, q = 1, pm.end()
+            while q < len(body) and d > 0:
+                if body[q] == "{":
+                    d += 1
+                elif body[q] == "}":
+                    d -= 1
+                q += 1
+            pb = body[pm.end():q - 1]
+            md = re.search(r'direction\s*:\s*"?(\w+)"?', pb)
+            if not md:
+                continue
+            if md.group(1) == "input":
+                inputs.append(pname)
+            elif md.group(1) == "output":
+                outputs.append(pname)
+                mf = re.search(r'function\s*:\s*"([^"]+)"', pb)
+                if mf and not is_ff:
+                    assigns.append(f"  assign {pname} = {_conv(mf.group(1))};")
+                elif mf and is_ff:
+                    fn = mf.group(1).strip()
+                    if fn == iq_name or fn == "Q":
+                        assigns.append(f"  assign {pname} = iq;")
+                    elif fn == iqn_name or fn == "QN" or fn == f"!{iq_name}" or fn == f"{iq_name}'":
+                        assigns.append(f"  assign {pname} = ~iq;")
+        ports = inputs + outputs
+        lines = [f"module {cname} ({', '.join(ports)});"]
+        if inputs:
+            lines.append(f"  input {', '.join(inputs)};")
+        if outputs:
+            lines.append(f"  output {', '.join(outputs)};")
+        if is_ff and clk_pin and next_state:
+            lines.append("  reg iq;")
+            sens = [f"{'negedge' if clk_neg else 'posedge'} {clk_pin}"]
+            for expr_s in (clr_expr, pre_expr):
+                if expr_s:
+                    m_pin = re.search(r"~\s*\(?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)?", expr_s)
+                    if m_pin:
+                        sens.append(f"negedge {m_pin.group(1)}")
+                    else:
+                        m_pos = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", expr_s)
+                        if m_pos:
+                            sens.append(f"posedge {m_pos.group(1)}")
+            lines.append(f"  always @({' or '.join(sens)}) begin")
+            if clr_expr and pre_expr:
+                lines.append(f"    if ({clr_expr}) iq <= 1'b0;")
+                lines.append(f"    else if ({pre_expr}) iq <= 1'b1;")
+                lines.append(f"    else iq <= {next_state};")
+            elif clr_expr:
+                lines.append(f"    if ({clr_expr}) iq <= 1'b0;")
+                lines.append(f"    else iq <= {next_state};")
+            elif pre_expr:
+                lines.append(f"    if ({pre_expr}) iq <= 1'b1;")
+                lines.append(f"    else iq <= {next_state};")
+            else:
+                lines.append(f"    iq <= {next_state};")
+            lines.append("  end")
+        lines.extend(assigns)
+        lines.append("endmodule\n")
+        mods.append("\n".join(lines))
+    return "\n".join(mods)
+
+
+def apply_validated_openroad_physical_eco(
+    accepted_odb: str | os.PathLike[str],
+    manifest_json: str | os.PathLike[str],
+    revised_netlist: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    *,
+    top_module: str,
+    tech_lef: str | os.PathLike[str],
+    cell_lefs: list[str | os.PathLike[str]],
+    liberty_tt: str | os.PathLike[str],
+    sdc_path: str | os.PathLike[str],
+    liberty_min: str | os.PathLike[str] | None = None,
+    liberty_max: str | os.PathLike[str] | None = None,
+    rcx_rules: str | os.PathLike[str] | None = None,
+    b_rtl_files: list[str | os.PathLike[str]] | None = None,
+    macro_lefs: list[str | os.PathLike[str]] | None = None,
+    cell_gds: list[str | os.PathLike[str]] | None = None,
+    klayout_drc_deck: str | os.PathLike[str] | None = None,
+    rt_min_layer: str = "MET1",
+    rt_max_layer: str = "MET6",
+    inject_fault: Literal["none", "mid_edit", "legalize", "timing", "route"] = "none",
+    openroad_bin: str | None = None,
+    sta_bin: str | None = None,
+    yosys_bin: str | None = None,
+) -> dict[str, Any]:
+    """ECO-01..12: Reversible OpenROAD/OpenDB bounded combinational physical ECO executor.
+
+    Preserves `accepted_odb` unconditionally (works on an isolated copy), validates manifest digests
+    and envelope eligibility, applies bounded add/remove/replace/reconnect edits in OpenDB, runs
+    `detailed_placement` + `check_placement`, invalidates changed-net RC, runs `global_route` +
+    `detailed_route` (`0` TrDRC), extracts OpenRCX SPEF, verifies 3-corner OpenSTA timing, optionally
+    runs KLayout DRC, and formally proves the post-ECO `.pnl.v` against `B` RTL via Yosys SAT.
+    Any error or injected fault rolls back deterministically leaving `accepted_odb` byte-identical.
+    """
+    t0 = time.perf_counter()
+    acc_p = StdPath(accepted_odb).resolve()
+    mf_p = StdPath(manifest_json).resolve()
+    rev_nl_p = StdPath(revised_netlist).resolve()
+    out_p = StdPath(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    lib_tt_p = StdPath(liberty_tt).resolve()
+    sdc_p = StdPath(sdc_path).resolve()
+
+    acc_sha_before = sha256_file(acc_p)
+    rev_nl_sha = sha256_file(rev_nl_p)
+    lib_sha = sha256_file(lib_tt_p)
+    sdc_sha = sha256_file(sdc_p)
+
+    resolved_or = openroad_bin or shutil.which("openroad") or "/home/antigravity/.local/bin/openroad"
+    resolved_sta = sta_bin or shutil.which("sta") or "/usr/bin/sta"
+    resolved_yosys = yosys_bin or str(StdPath(__file__).resolve().parents[2] / "build" / "yosys")
+
+    def _rollback(stage: str, reason: str, action: str = "ROLLBACK_TO_ACCEPTED_A") -> dict[str, Any]:
+        for cand in (out_p / "eco_final.odb", out_p / "eco_post.pnl.v", out_p / "eco.spef"):
+            cand.unlink(missing_ok=True)
+        acc_sha_after = sha256_file(acc_p)
+        return {
+            "schema": "phoenix.eco.physical_result.v1",
+            "applied": False,
+            "rolled_back": True,
+            "action": action,
+            "failure_stage": stage,
+            "reason": reason,
+            "inject_fault": inject_fault,
+            "accepted_a_sha256_before": acc_sha_before,
+            "accepted_a_sha256_after": acc_sha_after,
+            "accepted_a_sha256_intact": acc_sha_before == acc_sha_after,
+            "eco_wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    # 1. Validate manifest schema, envelope & digests (ECO-01, ECO-02)
+    try:
+        manifest = json.loads(mf_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return _rollback("PRECONDITION_MANIFEST", f"Malformed manifest JSON: {exc}")
+
+    if manifest.get("schema") != "yosys-asic-change-v1":
+        return _rollback("PRECONDITION_SCHEMA", f"Unsupported schema: {manifest.get('schema')!r}")
+    if not manifest.get("eco_eligible", manifest.get("physical_eco_enabled", False)) or manifest.get("unsupported_changes"):
+        return _rollback(
+            "PRECONDITION_ENVELOPE",
+            f"Unsupported ECO scope: {manifest.get('unsupported_changes') or 'eco_eligible=false'}",
+            action="FALLBACK_FULL_REBUILD",
+        )
+    exp_new = str(manifest.get("new_logical_digest", "")).removeprefix("sha256:")
+    if exp_new and exp_new != rev_nl_sha:
+        return _rollback("PRECONDITION_NETLIST_DIGEST", f"new_logical_digest mismatch: {exp_new} != {rev_nl_sha}")
+    exp_phy = str(manifest.get("physical_base_digest") or "").removeprefix("sha256:")
+    if exp_phy and exp_phy != acc_sha_before:
+        return _rollback("PRECONDITION_ODB_DIGEST", f"physical_base_digest mismatch: {exp_phy} != {acc_sha_before}")
+    exp_lib = str(manifest.get("library_digest") or "").removeprefix("sha256:")
+    if exp_lib and exp_lib != lib_sha:
+        return _rollback("PRECONDITION_LIB_DIGEST", f"library_digest mismatch: {exp_lib} != {lib_sha}")
+    exp_sdc = str(manifest.get("constraint_digest") or "").removeprefix("sha256:")
+    if exp_sdc and exp_sdc != sdc_sha:
+        return _rollback("PRECONDITION_SDC_DIGEST", f"constraint_digest mismatch: {exp_sdc} != {sdc_sha}")
+
+    # 2. Isolate work copy of accepted_a.odb (ECO-04)
+    work_odb = out_p / "eco_work.odb"
+    shutil.copy2(acc_p, work_odb)
+    final_odb = out_p / "eco_final.odb"
+    post_pnl = out_p / "eco_post.pnl.v"
+    eco_spef = out_p / "eco.spef"
+    drc_rpt = out_p / "eco_tr_drc.rpt"
+    pre_locs_p = out_p / "pre_locs.txt"
+    post_locs_p = out_p / "post_locs.txt"
+    eco_tcl = out_p / "apply_eco.tcl"
+
+    objs = manifest.get("objects") or {}
+    replaced_list = objs.get("replaced") or []
+    added_list = objs.get("added") or []
+    removed_list = objs.get("removed") or []
+    reconn_list = objs.get("reconnected") or []
+
+    # Build OpenDB patch commands cleanly
+    patch_lines: list[str] = []
+    if inject_fault == "mid_edit":
+        patch_lines.append('puts "PHOENIX_ECO_FAULT: injected mid_edit abort"')
+        patch_lines.append("error \"INJECTED_MID_EDIT_FAILURE\"")
+    for ent in removed_list:
+        cname = str(ent.get("cell", ent) if isinstance(ent, dict) else ent).lstrip("\\")
+        if cname:
+            patch_lines.append(
+                f'set _i [$block findInst "{cname}"]; if {{$_i ne "NULL"}} {{ odb::dbInst_destroy $_i }}'
+            )
+    for ent in added_list:
+        if isinstance(ent, dict) and ent.get("cell") and ent.get("type"):
+            cname = str(ent["cell"]).lstrip("\\")
+            mname = str(ent["type"]).lstrip("\\")
+            patch_lines.append(
+                f'set _m [$db findMaster "{mname}"]; '
+                f'if {{$_m ne "NULL" && [$block findInst "{cname}"] eq "NULL"}} {{ '
+                f'odb::dbInst_create $block $_m "{cname}" }}'
+            )
+    for ent in replaced_list:
+        if isinstance(ent, dict) and ent.get("cell") and ent.get("new_type"):
+            cname = str(ent["cell"]).lstrip("\\")
+            new_m = str(ent["new_type"]).lstrip("\\")
+            patch_lines.append(
+                f'set _i [$block findInst "{cname}"]; set _m [$db findMaster "{new_m}"]; '
+                f'if {{$_i ne "NULL" && $_m ne "NULL"}} {{ $_i swapMaster $_m; '
+                f'foreach _it [$_i getITerms] {{ set _n [$_it getNet]; if {{$_n ne "NULL" && [$_n getSigType] eq "SIGNAL"}} {{ lappend _dirty_nets $_n }} }} }}'
+            )
+    for ent in reconn_list:
+        if isinstance(ent, dict) and ent.get("net"):
+            nname = str(ent["net"]).lstrip("\\")
+            patch_lines.append(
+                f'set _n [$block findNet "{nname}"]; if {{$_n ne "NULL"}} {{ lappend _dirty_nets $_n }}'
+            )
+
+    if inject_fault == "legalize":
+        # Place an invalid out-of-core fixed instance or overlap to trigger check_placement failure
+        patch_lines.append(
+            'set _fm [lindex [$db getLibs] 0]; '
+            'set _cm ""; foreach _lib [$db getLibs] { foreach _ms [$_lib getMasters] { '
+            'if {[$_ms getType] eq "CORE" && ![$_ms isFiller]} { set _cm $_ms; break } }; if {$_cm ne ""} { break } }; '
+            'if {$_cm ne ""} { set _fi [odb::dbInst_create $block $_cm "phx_bad_legalize_inst"]; '
+            '$_fi setLocation -50000 -50000; $_fi setPlacementStatus FIRM }'
+        )
+
+    rcx_block = ""
+    if rcx_rules and StdPath(rcx_rules).is_file():
+        rcx_block = f"""
+extract_parasitics -ext_model_file "{StdPath(rcx_rules).resolve()}" -max_res 0 -coupling_threshold 0.1
+write_spef "{eco_spef}"
+"""
+    timing_fault_cmd = 'error "INJECTED_TIMING_FAILURE"' if inject_fault == "timing" else ""
+    route_fault_cmd = 'error "INJECTED_ROUTE_FAILURE"' if inject_fault == "route" else ""
+
+    tcl = "\n".join([
+        f'read_liberty "{lib_tt_p}"',
+        f'read_db "{work_odb}"',
+        f'read_sdc "{sdc_p}"',
+        "set db [ord::get_db]",
+        "set block [[$db getChip] getBlock]",
+        "set _dirty_nets [list]",
+        f'set fp_pre [open "{pre_locs_p}" w]',
+        "foreach _inst [$block getInsts] {",
+        '    set _mn [[$_inst getMaster] getName]',
+        '    if {[$_inst isPlaced] && ![[$_inst getMaster] isFiller] && ![string match "FILLER_*" [$_inst getName]] && ![regexp -nocase {^FILL[0-9_]} $_mn]} {',
+        "        lassign [$_inst getLocation] _x _y",
+        '        puts $fp_pre "[$_inst getName]|[$_inst getOrient]|$_x|$_y|$_mn"',
+        "    }",
+        "}",
+        "close $fp_pre",
+        # Strip all fillers (including CLASS CORE FILL32..FILL1 masters that lack isFiller) before ECO legalization
+        "set _filler_masters [list]",
+        "foreach _lib [$db getLibs] {",
+        "    foreach _ms [$_lib getMasters] {",
+        '        if {[$_ms isFiller] || [regexp -nocase {^FILL[0-9_]} [$_ms getName]]} { lappend _filler_masters [$_ms getName] }',
+        "    }",
+        "}",
+        "foreach _fi [$block getInsts] {",
+        '    set _fmn [[$_fi getMaster] getName]',
+        '    if {[[$_fi getMaster] isFiller] || [string match "FILLER_*" [$_fi getName]] || [regexp -nocase {^FILL[0-9_]} $_fmn]} { odb::dbInst_destroy $_fi }',
+        "}",
+        # Apply bounded ECO patch ops (ECO-04)
+        *patch_lines,
+        # Local legalization preserving unaffected cells (ECO-05)
+        "detailed_placement -disallow_one_site_gaps",
+        "check_placement -verbose",
+        # Invalidate changed-net routing / parasitics (ECO-06)
+        "set _invalidated_rc_nets 0",
+        "foreach _dn $_dirty_nets {",
+        "    set _w [$_dn getWire]",
+        '    if {$_w ne "NULL"} { odb::dbWire_destroy $_w; incr _invalidated_rc_nets }',
+        "}",
+        "puts \"PHOENIX_ECO_INVALIDATED_RC_NETS=$_invalidated_rc_nets\"",
+        "estimate_parasitics -placement",
+        # Timing check/repair (ECO-07)
+        timing_fault_cmd,
+        "repair_timing -setup -hold -setup_margin 0.0 -hold_margin 0.0 -repair_tns 100",
+        # Re-legalize, clamp routing layers, route & re-insert fillers (ECO-07)
+        route_fault_cmd,
+        "detailed_placement -disallow_one_site_gaps",
+        # Clear stale non-special dbWire segments from pre-ECO positions so displaced neighbor pins never cause checkConnectivity breaks
+        "foreach _n [$block getNets] {",
+        "    if {![$_n isSpecial]} {",
+        "        set _w [$_n getWire]",
+        '        if {$_w ne "NULL"} { odb::dbWire_destroy $_w }',
+        "    }",
+        "}",
+        f"set_routing_layers -signal {rt_min_layer}-{rt_max_layer} -clock {rt_min_layer}-{rt_max_layer}",
+        "global_route -congestion_iterations 20 -allow_congestion",
+        f'detailed_route -output_drc "{drc_rpt}" -drc_report_iter_step 1 -verbose 0',
+        "if {[llength $_filler_masters] > 0} { filler_placement $_filler_masters; global_connect }",
+        rcx_block,
+        f'set fp_post [open "{post_locs_p}" w]',
+        "foreach _inst [$block getInsts] {",
+        '    set _mn [[$_inst getMaster] getName]',
+        '    if {[$_inst isPlaced] && ![[$_inst getMaster] isFiller] && ![string match "FILLER_*" [$_inst getName]] && ![regexp -nocase {^FILL[0-9_]} $_mn]} {',
+        "        lassign [$_inst getLocation] _x _y",
+        '        puts $fp_post "[$_inst getName]|[$_inst getOrient]|$_x|$_y|$_mn"',
+        "    }",
+        "}",
+        "close $fp_post",
+        f'write_db "{final_odb}"',
+        f'write_verilog "{post_pnl}"',
+        "exit",
+    ])
+    eco_tcl.write_text(tcl + "\n", encoding="utf-8")
+
+    try:
+        proc = subprocess.run(
+            [resolved_or, "-no_init", "-exit", str(eco_tcl)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=240,
+        )
+    except subprocess.TimeoutExpired:
+        return _rollback("OPENROAD_TIMEOUT", "OpenROAD physical ECO timed out after 240s")
+
+    if proc.returncode != 0 or not final_odb.is_file() or not post_pnl.is_file():
+        f_stage = (
+            "MID_EDIT" if inject_fault == "mid_edit"
+            else "LEGALIZE" if inject_fault == "legalize"
+            else "TIMING" if inject_fault == "timing"
+            else "ROUTE" if inject_fault == "route"
+            else "OPENROAD_ECO"
+        )
+        return _rollback(f_stage, (proc.stderr or proc.stdout)[-800:].strip())
+
+    # Count TrDRC violations
+    tr_drc = 0
+    if drc_rpt.is_file():
+        tr_drc = len(re.findall(r"(?m)^violation type:", drc_rpt.read_text(encoding="utf-8", errors="replace")))
+    if tr_drc != 0:
+        return _rollback("DETAIL_ROUTE_DRC", f"Detailed route produced {tr_drc} TrDRC violations")
+
+    # Compute placement churn (ECO-05, ECO-12)
+    def _load_locs(p: StdPath) -> dict[str, tuple[str, int, int, str]]:
+        out: dict[str, tuple[str, int, int, str]] = {}
+        if p.is_file():
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                ps = ln.split("|")
+                if len(ps) == 5:
+                    out[ps[0]] = (ps[1], int(ps[2]), int(ps[3]), ps[4])
+        return out
+
+    pre_locs = _load_locs(pre_locs_p)
+    post_locs = _load_locs(post_locs_p)
+    unchanged_insts = 0
+    displaced_insts = 0
+    master_swapped = 0
+    for iname, pre_v in pre_locs.items():
+        if iname in post_locs:
+            post_v = post_locs[iname]
+            if pre_v[3] != post_v[3]:
+                master_swapped += 1
+            if pre_v[1] == post_v[1] and pre_v[2] == post_v[2] and pre_v[0] == post_v[0]:
+                unchanged_insts += 1
+            else:
+                displaced_insts += 1
+
+    # 3. 3-corner OpenSTA verification on post-ECO netlist + SPEF (ECO-08)
+    sta_corners: dict[str, dict[str, Any]] = {}
+    corner_libs: list[tuple[str, StdPath]] = [("nom_tt", lib_tt_p)]
+    if liberty_min and StdPath(liberty_min).is_file():
+        corner_libs.append(("min_ff", StdPath(liberty_min).resolve()))
+    if liberty_max and StdPath(liberty_max).is_file():
+        corner_libs.append(("max_ss", StdPath(liberty_max).resolve()))
+
+    if StdPath(resolved_sta).is_file():
+        for cname, clib in corner_libs:
+            stcl = out_p / f"sta_{cname}.tcl"
+            spef_ln = f'read_spef "{eco_spef}"' if eco_spef.is_file() else ""
+            stcl.write_text(
+                f"""read_liberty "{clib}"
+read_verilog "{post_pnl}"
+link_design {top_module}
+read_sdc "{sdc_p}"
+{spef_ln}
+set wns_max [sta::worst_slack_cmd "max"]
+set whs_min [sta::worst_slack_cmd "min"]
+puts "PHX_STA_WNS=$wns_max"
+puts "PHX_STA_WHS=$whs_min"
+exit
+""",
+                encoding="utf-8",
+            )
+            sp = subprocess.run([resolved_sta, "-no_init", "-exit", str(stcl)], capture_output=True, text=True, check=False, timeout=60)
+            m_w = re.search(r"PHX_STA_WNS=([\-0-9.eE+]+)", sp.stdout)
+            m_h = re.search(r"PHX_STA_WHS=([\-0-9.eE+]+)", sp.stdout)
+            def _to_ps(v_str: str) -> float:
+                v = float(v_str)
+                return round(v * 1e12 if abs(v) < 1e-4 else v * 1000.0, 3)
+            sta_corners[cname] = {
+                "rc": sp.returncode,
+                "wns_setup_ps": _to_ps(m_w.group(1)) if m_w else None,
+                "whs_hold_ps": _to_ps(m_h.group(1)) if m_h else None,
+            }
+
+    # 4. Optional real KLayout DRC check when a GDS input and DRC deck are provided (ECO-08)
+    klayout_drc_violations: int | None = None
+    klayout_bin = shutil.which("klayout")
+    if klayout_drc_deck and cell_gds and StdPath(klayout_drc_deck).is_file() and klayout_bin:
+        drc_lyrdb = out_p / "eco_klayout_drc.lyrdb"
+        gds_in = StdPath(cell_gds[0]).resolve()
+        kp = subprocess.run(
+            [
+                klayout_bin, "-b",
+                "-r", str(StdPath(klayout_drc_deck).resolve()),
+                "-rd", f"input={gds_in}",
+                "-rd", f"top_cell={top_module}",
+                "-rd", f"report={drc_lyrdb}",
+            ],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+        if kp.returncode != 0:
+            return _rollback("KLAYOUT_DRC_ERROR", (kp.stderr or kp.stdout)[-800:].strip())
+        if drc_lyrdb.is_file():
+            klayout_drc_violations = len(re.findall(r"<item>", drc_lyrdb.read_text(encoding="utf-8", errors="replace")))
+            if klayout_drc_violations != 0:
+                return _rollback("KLAYOUT_DRC_FAIL", f"KLayout DRC reported {klayout_drc_violations} violations")
+
+    # 5. Formal Yosys SAT equivalence proof: post-ECO physical netlist vs intended B RTL (ECO-08)
+    formal_status = "SKIPPED_NO_RTL"
+    if b_rtl_files:
+        sim_v = out_p / "eco_sim_cells.v"
+        sim_v.write_text(
+            _eco_generate_sim_models(lib_tt_p.read_text(encoding="utf-8", errors="replace"), post_pnl.read_text(encoding="utf-8", errors="replace")),
+            encoding="utf-8",
+        )
+        rtl_cmds = " ".join(f'read_verilog -sv "{StdPath(rf).resolve()}"' for rf in b_rtl_files)
+        ys_eq = out_p / "eco_equiv.ys"
+        ys_eq.write_text(
+            f"""{rtl_cmds}
+hierarchy -check -top {top_module}; proc; flatten; opt_clean -purge; async2sync
+design -stash gold_d
+read_verilog "{sim_v}" "{post_pnl}"
+hierarchy -check -top {top_module}; proc; flatten; opt_clean -purge; async2sync
+rename {top_module} gate
+design -copy-from gold_d -as gold {top_module}
+equiv_make gold gate equiv
+hierarchy -top equiv
+equiv_simple -undef
+equiv_induct -undef
+equiv_status -assert
+""",
+            encoding="utf-8",
+        )
+        ep = subprocess.run([resolved_yosys, "-Q", "-s", str(ys_eq)], capture_output=True, text=True, check=False, timeout=120)
+        if ep.returncode != 0:
+            return _rollback("FORMAL_EQUIV_FAIL", (ep.stderr or ep.stdout)[-800:].strip())
+        formal_status = "PASS_PROVED"
+
+    m_rc = re.search(r"PHOENIX_ECO_INVALIDATED_RC_NETS=(\d+)", proc.stdout)
+    acc_sha_after = sha256_file(acc_p)
+    return {
+        "schema": "phoenix.eco.physical_result.v1",
+        "applied": True,
+        "rolled_back": False,
+        "action": "ECO_COMMITTED_ISOLATED",
+        "inject_fault": inject_fault,
+        "accepted_a_sha256_before": acc_sha_before,
+        "accepted_a_sha256_after": acc_sha_after,
+        "accepted_a_sha256_intact": acc_sha_before == acc_sha_after,
+        "eco_odb_path": str(final_odb),
+        "eco_odb_sha256": sha256_file(final_odb),
+        "eco_pnl_path": str(post_pnl),
+        "eco_pnl_sha256": sha256_file(post_pnl),
+        "eco_spef_path": str(eco_spef) if eco_spef.is_file() else "",
+        "eco_spef_sha256": sha256_file(eco_spef) if eco_spef.is_file() else "",
+        "invalidated_rc_nets": int(m_rc.group(1)) if m_rc else 0,
+        "pre_placed_instances": len(pre_locs),
+        "post_placed_instances": len(post_locs),
+        "unaffected_preserved_instances": unchanged_insts,
+        "displaced_instances": displaced_insts,
+        "master_swapped_instances": master_swapped,
+        "tr_drc_violations": tr_drc,
+        "klayout_drc_violations": klayout_drc_violations,
+        "sta_corners": sta_corners,
+        "formal_proof": formal_status,
+        "eco_wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+

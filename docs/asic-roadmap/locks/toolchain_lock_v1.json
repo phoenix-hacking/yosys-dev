@@ -51,10 +51,10 @@
     "base_Recording_commit": "c47c00f8a95d1aa6b46964c88c7bbdff6160d6a7",
     "base_tree": "05733eac3e26cceb86b2d9882ae6ec135c106334",
     "binary_path": "/home/antigravity/phoenix-hacking/yosys-dev/build/yosys",
-    "binary_sha256": "14b43233d0cd427451b3b25309c1eaca5eea2270aeab09c1b00fe45e888f21bb",
+    "binary_sha256": "5c91ee76c21ff963c74b557a27338174affdf0f9b94aa5a2a573c08ebeecbe24",
     "cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DYOSYS_WITHOUT_SLANG=OFF -DYOSYS_WITHOUT_ABC=OFF -UYOSYS_ABC_EXECUTABLE",
     "cxx_standard": "c++20",
-    "version_banner": "Yosys 0.72+ (git sha1 bb948db74-dirty, Release, GNU /usr/bin/c++ 13.3.0) [github.com/phoenix-hacking/yosys-dev at main]"
+    "version_banner": "Yosys 0.72+ (git sha1 ffd5b0111-dirty, Release, GNU /usr/bin/c++ 13.3.0) [github.com/phoenix-hacking/yosys-dev at main]"
   },
   "schema": "phoenix.asic.toolchain_lock.v1",
   "submodules": {

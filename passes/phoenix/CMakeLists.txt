@@ -18,6 +18,9 @@ yosys_pass(phoenix_asic
 	phoenix_wir_qor.cc
 	phoenix_hie_fen_reg.cc
 	phoenix_eco_ppa_rel.cc
+	phoenix_research_r01_r03.cc
+	phoenix_research_r04_r06.cc
+	phoenix_research_r07_r08.cc
 	REQUIRES
 		libparse
 		libcache

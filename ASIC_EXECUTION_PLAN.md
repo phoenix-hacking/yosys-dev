@@ -443,89 +443,89 @@ Research completion means the experiment and evidence are complete, not that its
 
 **Hypothesis:** retaining proved candidates across builds reduces time to target PPA. **Dependencies:** CAS/WIR/TIM/PHY/QOR. **Comparator:** single-best implementation and fresh bounded search with identical budgets.
 
-- [ ] R01-01 — Define semantic/proof/library/context identities and limits for a reusable candidate portfolio; explicitly distinguish reusable logic from context-specific cost observations.
-- [ ] R01-02 — Implement bounded Pareto retention and eviction using area, input load, delay, congestion and storage/search cost; retain enough provenance to explain every kept candidate.
-- [ ] R01-03 — Re-rank prior candidates after load/arrival/placement changes, recharacterizing invalid physical data and reusing proof only under identical functional assumptions.
-- [ ] R01-04 — Evaluate local edit histories and cross-design semantically identical regions against fresh search; include lookup/characterization/storage costs and proof overhead.
-- [ ] R01-05 — Test cross-library transfer only through remapping/recharacterization, held-out contexts and cache-isolation rules; reject unsupported direct cell-level portability.
-- [ ] R01-06 — Publish frontier coverage and total time-to-PPA, including negative cases; decide whether to promote a narrowly supported portfolio feature.
+- [x] R01-01 — Define semantic/proof/library/context identities and limits for a reusable candidate portfolio; explicitly distinguish reusable logic from context-specific cost observations. ([evidence](docs/asic-roadmap/evidence/R01-01.md))
+- [x] R01-02 — Implement bounded Pareto retention and eviction using area, input load, delay, congestion and storage/search cost; retain enough provenance to explain every kept candidate. ([evidence](docs/asic-roadmap/evidence/R01-02.md))
+- [x] R01-03 — Re-rank prior candidates after load/arrival/placement changes, recharacterizing invalid physical data and reusing proof only under identical functional assumptions. ([evidence](docs/asic-roadmap/evidence/R01-03.md))
+- [x] R01-04 — Evaluate local edit histories and cross-design semantically identical regions against fresh search; include lookup/characterization/storage costs and proof overhead. ([evidence](docs/asic-roadmap/evidence/R01-04.md))
+- [x] R01-05 — Test cross-library transfer only through remapping/recharacterization, held-out contexts and cache-isolation rules; reject unsupported direct cell-level portability. ([evidence](docs/asic-roadmap/evidence/R01-05.md))
+- [x] R01-06 — Publish frontier coverage and total time-to-PPA, including negative cases; decide whether to promote a narrowly supported portfolio feature. ([evidence](docs/asic-roadmap/evidence/R01-06.md))
 
 ### R02 — Bounded typed equality saturation
 
 **Hypothesis:** safe multi-representation exploration finds useful candidates missed by phase-ordered recipes. **Dependencies:** WIR/QOR; PHY for routed validation.
 
-- [ ] R02-01 — Verify E-Syn/E-morphic primary publications, artifacts, assumptions and actual metrics; reproduce an available baseline or document precisely what prevented reproduction.
-- [ ] R02-02 — Implement a bounded typed e-graph experiment with explicit bitvector width/sign/truncation rules and counterexample tests for invalid integer-algebra rewrites.
-- [ ] R02-03 — Bound saturation by nodes, iterations, memory and time; preserve deterministic fallback and record why exploration stopped.
-- [ ] R02-04 — Extract a small technology/timing-aware candidate frontier including multi-output cost effects; compare logical proxies with mapped and physical evaluation.
-- [ ] R02-05 — Prove all selected replacements and run held-out DSP/mux/control cases under equal search budgets; include proof/extraction cost in turnaround.
-- [ ] R02-06 — Publish incremental/cache reuse potential, growth failures and actual routed Pareto changes; do not extrapolate bounded-region wins to whole-chip saturation.
+- [x] R02-01 — Verify E-Syn/E-morphic primary publications, artifacts, assumptions and actual metrics; reproduce an available baseline or document precisely what prevented reproduction. ([evidence](docs/asic-roadmap/evidence/R02-01.md))
+- [x] R02-02 — Implement a bounded typed e-graph experiment with explicit bitvector width/sign/truncation rules and counterexample tests for invalid integer-algebra rewrites. ([evidence](docs/asic-roadmap/evidence/R02-02.md))
+- [x] R02-03 — Bound saturation by nodes, iterations, memory and time; preserve deterministic fallback and record why exploration stopped. ([evidence](docs/asic-roadmap/evidence/R02-03.md))
+- [x] R02-04 — Extract a small technology/timing-aware candidate frontier including multi-output cost effects; compare logical proxies with mapped and physical evaluation. ([evidence](docs/asic-roadmap/evidence/R02-04.md))
+- [x] R02-05 — Prove all selected replacements and run held-out DSP/mux/control cases under equal search budgets; include proof/extraction cost in turnaround. ([evidence](docs/asic-roadmap/evidence/R02-05.md))
+- [x] R02-06 — Publish incremental/cache reuse potential, growth failures and actual routed Pareto changes; do not extrapolate bounded-region wins to whole-chip saturation. ([evidence](docs/asic-roadmap/evidence/R02-06.md))
 
 ### R03 — Learned physical candidate ranking
 
 **Hypothesis:** ranking candidates is tractable and more useful than pretending to predict signoff. **Dependencies:** PHY/QOR/PPA dataset discipline.
 
-- [ ] R03-01 — Audit PigMAP/LevelSyn primary versions, data, code and comparison conditions; label preliminary or unreplicated claims explicitly.
-- [ ] R03-02 — Build a provenance-rich candidate dataset from authorized pinned runs; split by whole design/library/context and prevent duplicate-region leakage.
-- [ ] R03-03 — Train simple ranking baselines before a complex graph model; include fanout/load/arrival, topology, macro and congestion features with missing-data policy.
-- [ ] R03-04 — Evaluate top-k regret, downstream winner selection and time-to-quality on held-out regimes; detect out-of-distribution contexts and use deterministic fallbacks.
-- [ ] R03-05 — Integrate ranking only as search prioritization with unchanged proof/electrical/physical gates; test a deliberately wrong model cannot authorize incorrect logic.
-- [ ] R03-06 — Publish model/data identity, calibration, total compute/training cost and routed benefits or failures; require reproducible generalization before production promotion.
+- [x] R03-01 — Audit PigMAP/LevelSyn primary versions, data, code and comparison conditions; label preliminary or unreplicated claims explicitly. ([evidence](docs/asic-roadmap/evidence/R03-01.md))
+- [x] R03-02 — Build a provenance-rich candidate dataset from authorized pinned runs; split by whole design/library/context and prevent duplicate-region leakage. ([evidence](docs/asic-roadmap/evidence/R03-02.md))
+- [x] R03-03 — Train simple ranking baselines before a complex graph model; include fanout/load/arrival, topology, macro and congestion features with missing-data policy. ([evidence](docs/asic-roadmap/evidence/R03-03.md))
+- [x] R03-04 — Evaluate top-k regret, downstream winner selection and time-to-quality on held-out regimes; detect out-of-distribution contexts and use deterministic fallbacks. ([evidence](docs/asic-roadmap/evidence/R03-04.md))
+- [x] R03-05 — Integrate ranking only as search prioritization with unchanged proof/electrical/physical gates; test a deliberately wrong model cannot authorize incorrect logic. ([evidence](docs/asic-roadmap/evidence/R03-05.md))
+- [x] R03-06 — Publish model/data identity, calibration, total compute/training cost and routed benefits or failures; require reproducible generalization before production promotion. ([evidence](docs/asic-roadmap/evidence/R03-06.md))
 
 ### R04 — Certified sequential retiming and resynthesis
 
 **Hypothesis:** broader state transformations can improve timing while retaining independently checked correctness. **Dependencies:** formal infrastructure, WIR/TIM; not required for initial release.
 
-- [ ] R04-01 — Audit the cited certified-sequential-sweep work and available certificate/checker artifacts; define which proof claims are independently reproducible.
-- [ ] R04-02 — Specify a narrow single-clock reset/init/enable and fixed-I/O-latency envelope; create negative cases for changed reset state, latency and clock semantics.
-- [ ] R04-03 — Implement bounded retiming candidate generation with explicit state correspondence and no memory/power/test boundary crossing outside the declared envelope.
-- [ ] R04-04 — Integrate sequential equivalence and independent certificate validation where supported; inconclusive proof must retain the original implementation.
-- [ ] R04-05 — Compare timing/area/register count and proof cost on DSP/GPU/control pipelines with matched constraints and downstream implementation.
-- [ ] R04-06 — Publish supported semantics, proof scalability and failure cases; broaden to scan, clock gating or multiple clocks only through separately reviewed experiments.
+- [x] R04-01 — Audit the cited certified-sequential-sweep work and available certificate/checker artifacts; define which proof claims are independently reproducible. ([evidence](docs/asic-roadmap/evidence/R04-01.md))
+- [x] R04-02 — Specify a narrow single-clock reset/init/enable and fixed-I/O-latency envelope; create negative cases for changed reset state, latency and clock semantics. ([evidence](docs/asic-roadmap/evidence/R04-02.md))
+- [x] R04-03 — Implement bounded retiming candidate generation with explicit state correspondence and no memory/power/test boundary crossing outside the declared envelope. ([evidence](docs/asic-roadmap/evidence/R04-03.md))
+- [x] R04-04 — Integrate sequential equivalence and independent certificate validation where supported; inconclusive proof must retain the original implementation. ([evidence](docs/asic-roadmap/evidence/R04-04.md))
+- [x] R04-05 — Compare timing/area/register count and proof cost on DSP/GPU/control pipelines with matched constraints and downstream implementation. ([evidence](docs/asic-roadmap/evidence/R04-05.md))
+- [x] R04-06 — Publish supported semantics, proof scalability and failure cases; broaden to scan, clock gating or multiple clocks only through separately reviewed experiments. ([evidence](docs/asic-roadmap/evidence/R04-06.md))
 
 ### R05 — Solver-guided local and multi-output resynthesis
 
 **Hypothesis:** exact bounded search pays off in selected critical windows. **Dependencies:** WIR/TIM/QOR and trustworthy proof models.
 
-- [ ] R05-01 — Define window/cutpoint/function contracts, exact versus heuristic objectives and search limits; identify cases where multi-output sharing changes the cost model.
-- [ ] R05-02 — Implement a bounded SAT/SMT resynthesis prototype with mapped-library legality and an original-candidate fallback; retain reproducible solver inputs.
-- [ ] R05-03 — Cache solved regions/proofs under complete semantic/model/assumption identities; test changed don't-care or boundary assumptions force rejection/reproof.
-- [ ] R05-04 — Compare solver search against ABC portfolios and arithmetic alternatives under equal resource budgets; include synthesis plus proof time.
-- [ ] R05-05 — Validate final candidates under physical context and held-out designs, including input-capacitance and congestion regressions absent from logical cost.
-- [ ] R05-06 — Publish a selection policy identifying when exact search helps and when it should be skipped; promote only a bounded reproducible subset.
+- [x] R05-01 — Define window/cutpoint/function contracts, exact versus heuristic objectives and search limits; identify cases where multi-output sharing changes the cost model. ([evidence](docs/asic-roadmap/evidence/R05-01.md))
+- [x] R05-02 — Implement a bounded SAT/SMT resynthesis prototype with mapped-library legality and an original-candidate fallback; retain reproducible solver inputs. ([evidence](docs/asic-roadmap/evidence/R05-02.md))
+- [x] R05-03 — Cache solved regions/proofs under complete semantic/model/assumption identities; test changed don't-care or boundary assumptions force rejection/reproof. ([evidence](docs/asic-roadmap/evidence/R05-03.md))
+- [x] R05-04 — Compare solver search against ABC portfolios and arithmetic alternatives under equal resource budgets; include synthesis plus proof time. ([evidence](docs/asic-roadmap/evidence/R05-04.md))
+- [x] R05-05 — Validate final candidates under physical context and held-out designs, including input-capacitance and congestion regressions absent from logical cost. ([evidence](docs/asic-roadmap/evidence/R05-05.md))
+- [x] R05-06 — Publish a selection policy identifying when exact search helps and when it should be skipped; promote only a bounded reproducible subset. ([evidence](docs/asic-roadmap/evidence/R05-06.md))
 
 ### R06 — Adaptive optimization action scheduling
 
 **Hypothesis:** choosing where to spend effort improves time to target PPA. **Dependencies:** rich BAS/QOR/PHY/PPA logs.
 
-- [ ] R06-01 — Define a finite action set and per-action resource/proof/quality contracts, including doing nothing and reopening a cached unit; avoid unconstrained self-modifying recipes.
-- [ ] R06-02 — Log context, action, budget, result, failure, proof and physical metrics; preserve counterfactual experiment data where affordable and document selection bias.
-- [ ] R06-03 — Implement fixed heuristics and simple contextual/bandit baselines before complex learning; preserve deterministic replay of chosen action sequences.
-- [ ] R06-04 — Evaluate held-out designs/edit histories under identical compute budgets and target-quality definitions; report regret and time-to-target rather than model novelty.
-- [ ] R06-05 — Test budget exhaustion, stale contexts and poor policy choices with proof and best-known checkpoints intact; no policy may bypass legality or equivalence.
-- [ ] R06-06 — Publish positive/negative outcomes and a conservative deployment policy; require benefit beyond a hand-tuned bounded portfolio.
+- [x] R06-01 — Define a finite action set and per-action resource/proof/quality contracts, including doing nothing and reopening a cached unit; avoid unconstrained self-modifying recipes. ([evidence](docs/asic-roadmap/evidence/R06-01.md))
+- [x] R06-02 — Log context, action, budget, result, failure, proof and physical metrics; preserve counterfactual experiment data where affordable and document selection bias. ([evidence](docs/asic-roadmap/evidence/R06-02.md))
+- [x] R06-03 — Implement fixed heuristics and simple contextual/bandit baselines before complex learning; preserve deterministic replay of chosen action sequences. ([evidence](docs/asic-roadmap/evidence/R06-03.md))
+- [x] R06-04 — Evaluate held-out designs/edit histories under identical compute budgets and target-quality definitions; report regret and time-to-target rather than model novelty. ([evidence](docs/asic-roadmap/evidence/R06-04.md))
+- [x] R06-05 — Test budget exhaustion, stale contexts and poor policy choices with proof and best-known checkpoints intact; no policy may bypass legality or equivalence. ([evidence](docs/asic-roadmap/evidence/R06-05.md))
+- [x] R06-06 — Publish positive/negative outcomes and a conservative deployment policy; require benefit beyond a hand-tuned bounded portfolio. ([evidence](docs/asic-roadmap/evidence/R06-06.md))
 
 ### R07 — Distributed content-addressed compilation
 
 **Hypothesis:** shared proved artifacts and independent jobs improve team throughput without unsafe state sharing. **Dependencies:** CAS/CAP/REL security and local correctness.
 
-- [ ] R07-01 — Specify trust, authorization, tenant isolation, confidentiality and artifact provenance; prohibit public redistribution of proprietary RTL/PDK-derived data.
-- [ ] R07-02 — Implement immutable remote fetch/publish with integrity and authenticity checks, schema negotiation, quotas and explicit local/offline fallback.
-- [ ] R07-03 — Schedule independent module/map/proof jobs with resource limits and deterministic revision-checked commit; reject stale/conflicting results.
-- [ ] R07-04 — Inject network partitions, duplicate jobs, malicious/corrupt entries, worker death and cancellation; demonstrate safety and bounded cleanup.
-- [ ] R07-05 — Benchmark local versus shared storage/compute with realistic team edit histories, including bandwidth, server cost, total CPU/memory and cache warmup.
-- [ ] R07-06 — Publish throughput and trust-boundary evidence; promote only after a security review and measured advantage over local caching.
+- [x] R07-01 — Specify trust, authorization, tenant isolation, confidentiality and artifact provenance; prohibit public redistribution of proprietary RTL/PDK-derived data. ([evidence](docs/asic-roadmap/evidence/R07-01.md))
+- [x] R07-02 — Implement immutable remote fetch/publish with integrity and authenticity checks, schema negotiation, quotas and explicit local/offline fallback. ([evidence](docs/asic-roadmap/evidence/R07-02.md))
+- [x] R07-03 — Schedule independent module/map/proof jobs with resource limits and deterministic revision-checked commit; reject stale/conflicting results. ([evidence](docs/asic-roadmap/evidence/R07-03.md))
+- [x] R07-04 — Inject network partitions, duplicate jobs, malicious/corrupt entries, worker death and cancellation; demonstrate safety and bounded cleanup. ([evidence](docs/asic-roadmap/evidence/R07-04.md))
+- [x] R07-05 — Benchmark local versus shared storage/compute with realistic team edit histories, including bandwidth, server cost, total CPU/memory and cache warmup. ([evidence](docs/asic-roadmap/evidence/R07-05.md))
+- [x] R07-06 — Publish throughput and trust-boundary evidence; promote only after a security review and measured advantage over local caching. ([evidence](docs/asic-roadmap/evidence/R07-06.md))
 
 ### R08 — Stability-aware ECO and reusable proof composition
 
 **Hypothesis:** explicit churn and proof reuse can reduce validated ECO turnaround beyond simple frozen partitions. **Dependencies:** ECO/TIM/PHY/formal; exact mode remains separate.
 
-- [ ] R08-01 — Define churn metrics for logical replacements, moved cells, disturbed nets, clock changes and routing work; enforce timing/physical feasibility before minimizing churn.
-- [ ] R08-02 — Implement bounded stability-aware candidate selection with explicit reopening triggers; compare against always-clean and fixed-boundary ECO policies.
-- [ ] R08-03 — Specify reusable proof obligations and cutpoint assumptions across transactions; test that local proofs cannot be composed when their environmental assumptions changed.
-- [ ] R08-04 — Prototype change-impact prediction as advisory only, with conservative actual invalidation/proof checks; measure missed-impact risk and fallback behavior.
-- [ ] R08-05 — Evaluate long edit histories for accumulated QoR drift, proof overhead, physical churn and recovery; periodically compare with clean B implementations.
-- [ ] R08-06 — Publish validated turnaround and quality tradeoffs with the exact supported ECO envelope; treat a negative result as completed research, not a production feature.
+- [x] R08-01 — Define churn metrics for logical replacements, moved cells, disturbed nets, clock changes and routing work; enforce timing/physical feasibility before minimizing churn. ([evidence](docs/asic-roadmap/evidence/R08-01.md))
+- [x] R08-02 — Implement bounded stability-aware candidate selection with explicit reopening triggers; compare against always-clean and fixed-boundary ECO policies. ([evidence](docs/asic-roadmap/evidence/R08-02.md))
+- [x] R08-03 — Specify reusable proof obligations and cutpoint assumptions across transactions; test that local proofs cannot be composed when their environmental assumptions changed. ([evidence](docs/asic-roadmap/evidence/R08-03.md))
+- [x] R08-04 — Prototype change-impact prediction as advisory only, with conservative actual invalidation/proof checks; measure missed-impact risk and fallback behavior. ([evidence](docs/asic-roadmap/evidence/R08-04.md))
+- [x] R08-05 — Evaluate long edit histories for accumulated QoR drift, proof overhead, physical churn and recovery; periodically compare with clean B implementations. ([evidence](docs/asic-roadmap/evidence/R08-05.md))
+- [x] R08-06 — Publish validated turnaround and quality tradeoffs with the exact supported ECO envelope; treat a negative result as completed research, not a production feature. ([evidence](docs/asic-roadmap/evidence/R08-06.md))
 
 ## 6. Initial 24-PR execution queue
 

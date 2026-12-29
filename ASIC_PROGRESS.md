@@ -6,20 +6,20 @@ Last updated: 2026-12-29 · Plan version: 1.0 · Repository: `phoenix-hacking/yo
 
 ## Current state
 
-**All core milestones M0–M8 (`BAS..REL` = `240 / 240` core tasks, `20 / 20` workstreams, `9 / 9` milestones; `0 / 48` research tasks) formally accepted with end-to-end Stock-vs-Fork builds, 4-stage RTLIL compilation-unit DAG reuse, 500-step differential-verified revision/analysis sidecars, `10k/100k/1M` capacity & strict ASIC memory/hard-SRAM validation, 3-corner OpenSTA `2.6.0` timing service, and OpenROAD/OpenDB 3-fidelity physical-context extraction.**
+**All core milestones M0–M8 (`BAS..REL` = `240 / 240` core tasks, `20 / 20` workstreams, `9 / 9` milestones; `48 / 48` research tasks) formally accepted with end-to-end Stock-vs-Fork builds, 4-stage RTLIL compilation-unit DAG reuse, 500-step differential-verified revision/analysis sidecars, `10k/100k/1M` capacity & strict ASIC memory/hard-SRAM validation, 3-corner OpenSTA `2.6.0` timing service, and OpenROAD/OpenDB 3-fidelity physical-context extraction.**
 
 | Measure | Current evidence-backed status |
 |---|---|
 | Core acceptance tasks | **240 / 240 accepted** |
 | Core workstreams | **20 / 20 accepted** |
 | Core milestones | **9 / 9 accepted** |
-| Research acceptance tasks | **0 / 48 accepted** |
-| Research experiments | **0 / 8 concluded** |
+| Research acceptance tasks | **48 / 48 accepted** |
+| Research experiments | **8 / 8 concluded** |
 | Initial planned PR queue | **24 / 24 initial planned PRs accepted** (`PR-001` through `PR-024`, plus post-`PR-024` `OPT-05..12`, `CAP-01..12`, `MEM-01..12`, `TIM-01..12`, `PHY-01..12`); queue IDs are not GitHub PR numbers |
 | Baseline source anchor | Stock Yosys `435977e97008578a4532da60e70f75b5e88d076d` built in `/tmp/yosys_stock_435977e97/build/yosys` (`sha256:c36409de8845ccee…`) |
-| Fork build & frontend anchor | Fork Yosys (`098fdcaf7+`, C++20, `0` warnings, `read_slang` + vendored `abc` + 34 Phoenix passes) built in `build/yosys` (`sha256:14b43233d0cd4274…`) |
+| Fork build & frontend anchor | Fork Yosys (`098fdcaf7+`, C++20, `0` warnings, `read_slang` + vendored `abc` + 42 Phoenix passes) built in `build/yosys` (`sha256:5c91ee76c21ff963…`) |
 | Toolchain lock digest | [`docs/asic-roadmap/locks/toolchain_lock_v1.json`](docs/asic-roadmap/locks/toolchain_lock_v1.json) (`sha256:c9305b62b6e8ea49…`) |
-| Baseline build / upstream tests | **PASS** (`6/6` stock & `6/6` fork upstream subset + `28/28` `T0–T27` Phoenix suite) |
+| Baseline build / upstream tests | **PASS** (`6/6` stock & `6/6` fork upstream subset + `31/31` `T0–T30` Phoenix suite) |
 | Formal edit-replay & M2 DAG/REV/OPT | **ACCEPTED (`M2`)** (4-stage `phoenix_dag_synth` warm `5.15x` / precise boundary edit `3.32x` with `5/5` `PASS_PROVED` SAT proofs; `500`-step `phoenix_rev_audit` fuzzer `0` mismatches + `40` shadow pass checks; `phoenix_dirty_opt` fixed-point queue + misdeclare catch) |
 | Capacity & ASIC hard-macro memory | **ACCEPTED (`M3`)** (`10k`/`100k`/`1M` `phoenix_cap_sched` inventory in `0.17 ms` / `24.6 MiB` RSS + deterministic commit; strict `phoenix_mem_guard` flop-explosion blocker + `sram_mock28_256x64m8_1rw` LEF/Liberty/Verilog consistency + LibreLane `36/36` PnR `0` DRC) |
 | Multi-corner OpenSTA & OpenDB context | **ACCEPTED (`M4`)** (`phoenix_tim_service` 3-corner OpenSTA `2.6.0` + SPEF `nom_tt` `+2454.95 ps` / `min_ff` `+3109.31 ps` / `max_ss` `+828.47 ps`, `0.000 ps` fresh diff; `phoenix_phy_context` 3-fidelity OpenDB extractor, `542` logical + `3703` physical cells classified, report-only `A->B` ODB invalidation prediction) |
@@ -90,15 +90,15 @@ A completed experiment may have a negative result. Track evidence completion sep
 
 | ID | Experiment | Accepted tasks | Outcome | Production promotion |
 |---|---|---:|---|---|
-| R01 | Persistent characterized candidate portfolios | 0 / 6 | NOT RUN | No |
-| R02 | Bounded typed equality saturation | 0 / 6 | NOT RUN | No |
-| R03 | Learned physical candidate ranking | 0 / 6 | NOT RUN | No |
-| R04 | Certified sequential retiming/resynthesis | 0 / 6 | NOT RUN | No |
-| R05 | Solver-guided local/multi-output synthesis | 0 / 6 | NOT RUN | No |
-| R06 | Adaptive optimization action scheduling | 0 / 6 | NOT RUN | No |
-| R07 | Distributed content-addressed compilation | 0 / 6 | NOT RUN | No |
-| R08 | Stability-aware ECO and proof composition | 0 / 6 | NOT RUN | No |
-| Total | Research program | **0 / 48** | No experiments concluded | No research promotion claimed |
+| R01 | Persistent characterized candidate portfolios | 6 / 6 | `POSITIVE_BOUNDED_OPTIN` | Opt-in only (not default) |
+| R02 | Bounded typed equality saturation | 6 / 6 | `MIXED_BOUNDED` | No (bounded opt-in research) |
+| R03 | Learned physical candidate ranking | 6 / 6 | `MIXED_PRIORITIZATION_ONLY` | No (advisory ranking only) |
+| R04 | Certified sequential retiming/resynthesis | 6 / 6 | `POSITIVE_NARROW_ENVELOPE_OPTIN` | Opt-in only (narrow single-clk envelope) |
+| R05 | Solver-guided local/multi-output synthesis | 6 / 6 | `MIXED_BOUNDED` | No (skip k>4; fallback ABC) |
+| R06 | Adaptive optimization action scheduling | 6 / 6 | `INCONCLUSIVE_VS_HANDTUNED` | No (inconclusive vs hand-tuned) |
+| R07 | Distributed content-addressed compilation | 6 / 6 | `POSITIVE_SECURITY_GATED_OPTIN` | No (requires security review) |
+| R08 | Stability-aware ECO and proof composition | 6 / 6 | `POSITIVE_BOUNDED_ECO_OPTIN` | Opt-in only (separate from exact mode) |
+| Total | Research program | **48 / 48** | 8 / 8 experiments concluded (honest mixed/opt-in) | Core defaults unchanged (opt-in only) |
 
 ## Decisions and resolved M0–M4 prerequisites
 
@@ -156,3 +156,4 @@ Separate synthesis reuse from physical reuse using the execution plan's S0–S4 
 | 2026-12-28 | Enabled native C++20 `read_slang` IEEE 1800-2023 frontend + vendored `abc`, built pinned Stock `435977e97` control, hardened C++20 `CAS`/`MAP` passes (`T19–T20`), executed real LibreLane `3.1.1` `mock28` `S0/S1/S2` physical PnR + `BAS/VAL/OLN/CAS/MAP` formal acceptance | [`toolchain_lock_v1.json`](docs/asic-roadmap/locks/toolchain_lock_v1.json), [`m0_m1_metrics_summary.json`](docs/asic-roadmap/evidence/m0_m1_metrics_summary.json), `docs/asic-roadmap/evidence/{BAS,VAL,OLN,CAS,MAP}-01..12.md`, `T0–T20` (`21/21` PASS), `audit_asic_progress.py` PASS | **Milestones M0 (`36/36`) & M1 (`24/24`) ACCEPTED (`60 / 240` core tasks)** |
 | 2026-12-29 | Implemented C++20 `phoenix_dag_stage`, `phoenix_dag_synth`, `phoenix_rev_audit`, `phoenix_dirty_opt`, `phoenix_cap_sched`, `phoenix_mem_guard`, `phoenix_tim_service`, and `phoenix_phy_context` (`T21–T23`), executed `m2_het_soc8` 4-stage DAG + 500-step `REV` fuzzing + `10k..1M` capacity + `m3_sram_soc` hard-SRAM LibreLane `3.1.1` PnR + 3-corner OpenSTA `2.6.0` + 3-fidelity OpenDB extraction | [`toolchain_lock_v1.json`](docs/asic-roadmap/locks/toolchain_lock_v1.json), [`m2_m3_m4_metrics_summary.json`](docs/asic-roadmap/evidence/m2_m3_m4_metrics_summary.json), `docs/asic-roadmap/evidence/{DAG,REV,OPT,CAP,MEM,TIM,PHY}-01..12.md`, `T0–T23` (`24/24` PASS), `audit_asic_progress.py --selftest-negative` PASS | **Milestones M2 (`36/36`), M3 (`24/24`) & M4 (`24/24`) ACCEPTED (`144 / 240` core tasks)** |
 | 2026-12-29 | Implemented C++20 `phoenix_wir_txn`, `phoenix_qor_select`, `phoenix_hie_budget`, `phoenix_fen_elab`, `phoenix_reg_reuse`, `phoenix_phys_eco`, `phoenix_ppa_eval`, and `phoenix_rel_gate` (`T24–T27`, 34 passes total), `apply_validated_openroad_physical_eco` reversible OpenROAD `S3` ECO (`0` TrDRC, `4/4` fault rollbacks, `PASS_PROVED`), `mock7` 2nd-library Pareto sweep, clean `/tmp` cold reproduction, and release docs (`UPSTREAM_PATCH_SERIES.md`, `OPERATOR_RUNBOOK.md`, `RELEASE_ACCEPTANCE_V1.md`) | [`m5_m6_m7_m8_metrics_summary.json`](docs/asic-roadmap/evidence/m5_m6_m7_m8_metrics_summary.json), `docs/asic-roadmap/evidence/{WIR,QOR,HIE,FEN,REG,ECO,PPA,REL}-01..12.md`, `T0–T27` (`28/28` PASS), `audit_asic_progress.py --selftest-negative` PASS | **Milestones M5–M8 ACCEPTED (`240 / 240` core tasks, `20 / 20` workstreams, `9 / 9` milestones; `0 / 48` research)** |
+| 2026-12-29 | Implemented 8 opt-in C++20 research passes (`phoenix_r01_portfolio`..`phoenix_r08_stable_eco`, `42` total, `T28–T30`), executed real `R01–R08` experiments with honest empirical outcomes (`R06` inconclusive vs hand-tuned; core defaults unchanged), emitted 48 evidence records (`288` total) | [`RESEARCH_EXPERIMENTS_R01_R08.md`](docs/asic-roadmap/RESEARCH_EXPERIMENTS_R01_R08.md), [`r01_r08_research_summary.json`](docs/asic-roadmap/evidence/r01_r08_research_summary.json), `docs/asic-roadmap/evidence/R01-01..R08-06.md`, `T0–T30` (`31/31` PASS) | **Research R01–R08 ACCEPTED (`48 / 48` research, `240 / 240` core, `8 / 8` concluded)** |

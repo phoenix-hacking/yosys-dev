@@ -234,6 +234,16 @@ def audit_repository(root: Path) -> tuple[bool, dict[str, Any], list[str]]:
         if not wpat.search(prog_txt):
             errors.append(f"ASIC_PROGRESS.md Workstream ledger row for {ws} does not match `{acc} / 12`")
 
+    # 5b. Cross-check Research ledger rows (R01..R08) and Total row
+    for rs in RESEARCH_STREAMS:
+        r_acc = sum(1 for i in range(1, 7) if seen.get(f"{rs}-{i:02d}", False))
+        rpat = re.compile(rf"^\|\s*{rs}\s*\|[^|]+\|\s*{r_acc}\s*/\s*6\s*\|", re.M)
+        if not rpat.search(prog_txt):
+            errors.append(f"ASIC_PROGRESS.md Research ledger row for {rs} does not match `{r_acc} / 6`")
+    rtot_pat = re.compile(rf"^\|\s*Total\s*\|\s*Research program\s*\|\s*\*\*{len(checked_res)}\s*/\s*48\*\*\s*\|", re.M)
+    if not rtot_pat.search(prog_txt):
+        errors.append(f"ASIC_PROGRESS.md Research ledger Total row does not match `**{len(checked_res)} / 48**`")
+
     # 6. If M0 and M1 are accepted, verify Benchmark scorecard is populated with real measured values
     if ms_counts["M0"][0] == 36 and ms_counts["M1"][0] == 24:
         sc_sec = prog_txt.split("## Benchmark scorecard")

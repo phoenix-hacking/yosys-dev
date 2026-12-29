@@ -6,9 +6,9 @@ PDKS_ROOT="${PHOENIX_PDKS_ROOT:-/home/antigravity/phoenix-hacking/pdks}"
 TMP_DIR="$(mktemp -d /tmp/phx_yosys_test_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (34 passes)..."
+echo "[T0] Verifying yosys-dev version, native read_slang frontend, and Phoenix pass registration (42 passes)..."
 "$YOSYS_BIN" -V
-"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share; help phoenix_dag_stage; help phoenix_dag_synth; help phoenix_rev_audit; help phoenix_dirty_opt; help phoenix_cap_sched; help phoenix_mem_guard; help phoenix_tim_service; help phoenix_phy_context; help phoenix_wir_txn; help phoenix_qor_select; help phoenix_hie_budget; help phoenix_fen_elab; help phoenix_reg_reuse; help phoenix_phys_eco; help phoenix_ppa_eval; help phoenix_rel_gate" >/dev/null
+"$YOSYS_BIN" -q -p "help read_slang; help phoenix_analysis; help phoenix_egraph_opt; help phoenix_map_cache; help phoenix_hier_synth; help phoenix_asic_opt; help phoenix_gui_export; help phoenix_datapath; help phoenix_retime; help phoenix_upf; help phoenix_dft; help phoenix_cas_audit; help phoenix_mutate_fault; help phoenix_mig_xag; help phoenix_ispatial; help phoenix_mbff; help phoenix_eco_patch; help phoenix_cut_map; help phoenix_csa_share; help phoenix_dag_stage; help phoenix_dag_synth; help phoenix_rev_audit; help phoenix_dirty_opt; help phoenix_cap_sched; help phoenix_mem_guard; help phoenix_tim_service; help phoenix_phy_context; help phoenix_wir_txn; help phoenix_qor_select; help phoenix_hie_budget; help phoenix_fen_elab; help phoenix_reg_reuse; help phoenix_phys_eco; help phoenix_ppa_eval; help phoenix_rel_gate; help phoenix_r01_portfolio; help phoenix_r02_typed_esat; help phoenix_r03_ranker; help phoenix_r04_cert_retime; help phoenix_r05_exact_synth; help phoenix_r06_bandit_sched; help phoenix_r07_dist_cas; help phoenix_r08_stable_eco" >/dev/null
 
 # Unpack TT Liberties for mock28, mock7, mock3
 for node in mock28 mock7 mock3; do
@@ -2393,5 +2393,69 @@ assert rel["schema_binary_compat_reject_ok"] is True, rel
 print("  T27 PASS:", {"ppa": ppa["passed"], "rel": rel["passed"], "compat_reject": rel["schema_binary_compat_reject_ok"]})
 PY
 
-echo "ALL 28/28 PHOENIX YOSYS-DEV TESTS (T0-T27) PASSED"
+echo "[T28] Research R01-R03 (phoenix_r01_portfolio, phoenix_r02_typed_esat, phoenix_r03_ranker)..."
+mkdir -p "$TMP_DIR/t28_portfolio"
+cat > "$TMP_DIR/t28.v" <<'EOF'
+module top_t28(input [7:0] a, b, output [7:0] y0, y1);
+  assign y0 = (a * 8'd2) + (a * 8'd0) + b;
+  assign y1 = (a << 8'd1) ^ b;
+endmodule
+EOF
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t28.v;
+  hierarchy -check -top top_t28; proc;
+  phoenix_r01_portfolio -top top_t28 -portfolio_dir $TMP_DIR/t28_portfolio -selftest -report_json $TMP_DIR/t28_r01.json;
+  phoenix_r02_typed_esat -top top_t28 -max_nodes 256 -max_iters 6 -selftest_counterexamples -report_json $TMP_DIR/t28_r02.json;
+  phoenix_r03_ranker -report_json $TMP_DIR/t28_r03.json;
+  phoenix_r03_ranker -adversarial_wrong_model -report_json $TMP_DIR/t28_r03_adv.json;
+"
+python3 - "$TMP_DIR/t28_r01.json" "$TMP_DIR/t28_r02.json" "$TMP_DIR/t28_r03.json" "$TMP_DIR/t28_r03_adv.json" <<'PY'
+import json, sys
+r1, r2, r3, r3a = [json.load(open(p)) for p in sys.argv[1:]]
+assert r1["schema"] == "phoenix.r01.portfolio.v1" and r1["passed"] is True and r1["cross_lib_direct_port_rejected"] is True, r1
+assert r2["schema"] == "phoenix.r02.typed_esat.v1" and r2["passed"] is True and r2["unsound_rewrites_rejected"] is True, r2
+assert r3["schema"] == "phoenix.r03.ranker.v1" and r3["passed"] is True and r3["ood_fallback_triggered"] is True, r3
+assert r3a["passed"] is True and r3a["illegal_authorized"] == 0, r3a
+print("  T28 PASS:", {"r01": r1["retained_frontier_size"], "r02_rew": r2["rewrites_applied"], "r03_regret": r3["top1_regret_ps"], "r03_adv_illegal": r3a["illegal_authorized"]})
+PY
 
+echo "[T29] Research R04-R06 (phoenix_r04_cert_retime, phoenix_r05_exact_synth, phoenix_r06_bandit_sched)..."
+mkdir -p "$TMP_DIR/t29_r05_cache"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t13.v;
+  hierarchy -check -top top_t13; proc;
+  phoenix_r04_cert_retime -top top_t13 -selftest_negative -emit_cert_json $TMP_DIR/t29_r04_cert.json -report_json $TMP_DIR/t29_r04.json;
+  phoenix_r05_exact_synth -window_k 3 -dc_assumption_id dc_v1 -cache_dir $TMP_DIR/t29_r05_cache -report_json $TMP_DIR/t29_r05_cold.json;
+  phoenix_r05_exact_synth -window_k 3 -dc_assumption_id dc_v1 -cache_dir $TMP_DIR/t29_r05_cache -report_json $TMP_DIR/t29_r05_warm.json;
+  phoenix_r05_exact_synth -window_k 6 -dc_assumption_id dc_v1 -cache_dir $TMP_DIR/t29_r05_cache -report_json $TMP_DIR/t29_r05_skip.json;
+  phoenix_r06_bandit_sched -seed 42 -budget_ms 100 -selftest_adversarial -report_json $TMP_DIR/t29_r06_a.json;
+  phoenix_r06_bandit_sched -seed 42 -budget_ms 100 -report_json $TMP_DIR/t29_r06_b.json;
+"
+python3 - "$TMP_DIR/t29_r04.json" "$TMP_DIR/t29_r05_cold.json" "$TMP_DIR/t29_r05_warm.json" "$TMP_DIR/t29_r05_skip.json" "$TMP_DIR/t29_r06_a.json" "$TMP_DIR/t29_r06_b.json" <<'PY'
+import json, sys
+r4, r5c, r5w, r5s, r6a, r6b = [json.load(open(p)) for p in sys.argv[1:]]
+assert r4["schema"] == "phoenix.r04.cert_retime.v1" and r4["passed"] is True and r4["negative_guards_passed"] is True, r4
+assert r5c["passed"] is True and r5c["cache_hit"] is False and r5c["multi_output_gate_savings"] == 1, r5c
+assert r5w["passed"] is True and r5w["cache_hit"] is True and r5w["dc_change_rejected_stale_proof"] is True, r5w
+assert r5s["selection_policy"] == "SKIP_EXCEED_K4_FALLBACK_ABC", r5s
+assert r6a["passed"] is True and r6a["replay_digest"] == r6b["replay_digest"] and r6a["checkpoint_preserved_on_adversarial"] is True, (r6a, r6b)
+print("  T29 PASS:", {"r04_neg": r4["negative_guards_passed"], "r05_warm_hit": r5w["cache_hit"], "r06_replay": r6a["replay_digest"][:12]})
+PY
+
+echo "[T30] Research R07-R08 (phoenix_r07_dist_cas, phoenix_r08_stable_eco)..."
+mkdir -p "$TMP_DIR/t30_remote_cas"
+"$YOSYS_BIN" -q -p "
+  phoenix_r07_dist_cas -remote_dir $TMP_DIR/t30_remote_cas -tenant team_a -confidentiality INTERNAL -selftest_faults -report_json $TMP_DIR/t30_r07.json;
+  phoenix_r07_dist_cas -remote_dir $TMP_DIR/t30_remote_cas -tenant team_a -confidentiality PROPRIETARY_DO_NOT_REDISTRIBUTE -report_json $TMP_DIR/t30_r07_prop.json;
+  phoenix_r08_stable_eco -max_drift_pct 8.0 -selftest -report_json $TMP_DIR/t30_r08.json;
+"
+python3 - "$TMP_DIR/t30_r07.json" "$TMP_DIR/t30_r07_prop.json" "$TMP_DIR/t30_r08.json" <<'PY'
+import json, sys
+r7, r7p, r8 = [json.load(open(p)) for p in sys.argv[1:]]
+assert r7["schema"] == "phoenix.r07.dist_cas.v1" and r7["passed"] is True and r7["faults_passed"] == 5 and r7["leaked_tmp_files"] == 0, r7
+assert r7p["publish_status"] == "REJECT_CONFIDENTIALITY_POLICY", r7p
+assert r8["schema"] == "phoenix.r08.stable_eco.v1" and r8["passed"] is True and r8["stale_assumption_composition_blocked"] is True, r8
+print("  T30 PASS:", {"r07_faults": f"{r7['faults_passed']}/{r7['faults_total']}", "r07_prop": r7p["publish_status"], "r08_winner": r8["selected_candidate"]})
+PY
+
+echo "ALL 31/31 PHOENIX YOSYS-DEV TESTS (T0-T30) PASSED"

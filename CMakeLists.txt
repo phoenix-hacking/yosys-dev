@@ -55,6 +55,10 @@ set(YOSYS_COMPONENTS "everything" CACHE STRING "List of components to build (use
 option(BUILD_SHARED_LIBS "Build libyosys as a shared library" ON)
 
 option(YOSYS_DISABLE_THREADS "Disable threading" OFF)
+option(YOSYS_ENABLE_THINLTO "Enable ThinLTO / LTO optimization" OFF)
+option(YOSYS_ENABLE_SIMD_DISPATCH "Enable runtime-dispatched AVX2/AVX-512/GFNI kernels" ON)
+option(YOSYS_ENABLE_OPENCL "Enable dynamic dlopen OpenCL 1.2/3.0 GPU/CPU offload" ON)
+set(YOSYS_ENABLE_CUDA "AUTO" CACHE STRING "CUDA dynamic offload mode (AUTO/ON/OFF)")
 set(YOSYS_ABC_EXECUTABLE "" CACHE FILEPATH
 	"Path to the ABC executable (empty for vendored, 'INTEGRATED-NOTFOUND' for in-process)")
 option(YOSYS_WITHOUT_ABC "Disable ABC support (not recommended)" OFF)
@@ -341,6 +345,9 @@ add_feature_info(with_editline YOSYS_ENABLE_EDITLINE "Using editline for prompt 
 add_feature_info(with_tcl YOSYS_ENABLE_TCL "Tcl scripting and SDC parsing")
 add_feature_info(with_python YOSYS_ENABLE_PYTHON "Python scripting and embedding")
 add_feature_info(with_verific YOSYS_ENABLE_VERIFIC "Verific frontend integration")
+add_feature_info(with_thinlto YOSYS_ENABLE_THINLTO "Optional LTO/ThinLTO optimization")
+add_feature_info(with_simd_dispatch YOSYS_ENABLE_SIMD_DISPATCH "Runtime-dispatched AVX2/AVX-512/GFNI kernels")
+add_feature_info(with_opencl YOSYS_ENABLE_OPENCL "Dynamic dlopen OpenCL 1.2/3.0 offload")
 message(STATUS "")
 feature_summary(WHAT PACKAGES_FOUND
 	DEFAULT_DESCRIPTION)
@@ -388,7 +395,13 @@ add_library(yosys_common INTERFACE)
 target_compile_definitions(yosys_common INTERFACE
 	_YOSYS_
 	$<$<CONFIG:Debug,RelWithDebInfo>:DEBUG>
+	$<$<BOOL:${YOSYS_ENABLE_SIMD_DISPATCH}>:YOSYS_ENABLE_SIMD_DISPATCH=1>
+	$<$<BOOL:${YOSYS_ENABLE_OPENCL}>:YOSYS_ENABLE_OPENCL=1>
 )
+if (YOSYS_ENABLE_THINLTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+	add_compile_options(-flto=auto)
+	add_link_options(-flto=auto)
+endif()
 target_include_directories(yosys_common INTERFACE
 	${YOSYS_CMAKE_SOURCE_DIR}
 	${YOSYS_CMAKE_BINARY_DIR}

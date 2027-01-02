@@ -1523,6 +1523,7 @@ public:
 	dict<RTLIL::IdString, RTLIL::Cell*> cells_;
 
 	std::vector<RTLIL::SigSig>   connections_;
+	uint64_t                     conn_epoch_ = 1;
 
 	idict<RTLIL::IdString> avail_parameters;
 	dict<RTLIL::IdString, RTLIL::Const> parameter_default_values;

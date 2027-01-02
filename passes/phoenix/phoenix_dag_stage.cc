@@ -10,6 +10,7 @@
 #include "passes/phoenix/phoenix_analysis_mgr.h"
 #include "kernel/attributes/import_export.h"
 #include "kernel/celltypes.h"
+#include "kernel/flat_arena.h"
 #include "kernel/sigtools.h"
 #include "kernel/yosys.h"
 
@@ -996,7 +997,7 @@ struct PhoenixDagSynthPass : public Pass {
 		log("    phoenix_dag_synth -top <top> -liberty <lib> [-cache_dir <dir>] [-disable_cache]\n");
 		log("                      [-mapper <abc|cut_map|abc_new>] [-D <ps>] [-dont_use <cell>...]\n");
 		log("                      [-conservative | -precise_boundary] [-extra_coarse_script <cmds>]\n");
-		log("                      [-stats_json <file>]\n");
+		log("                      [-stats_json <file>] [-arena_snapshot <file.phx_arena>]\n");
 		log("\n");
 		log("Compiles each reachable compilation unit in isolated designs across 4 content-addressed\n");
 		log("stages (`elaborated` -> `coarse` -> `tech_indep` -> `mapped`), links only reachable units\n");
@@ -1009,7 +1010,7 @@ struct PhoenixDagSynthPass : public Pass {
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		auto t_total0 = std::chrono::steady_clock::now();
 		std::string top_name, liberty_path, cache_dir = "/tmp/phoenix-yosys-dag-cache";
-		std::string mapper = "abc", extra_coarse_script, stats_json;
+		std::string mapper = "abc", extra_coarse_script, stats_json, arena_snapshot;
 		std::vector<std::string> dont_use;
 		double delay_ps = 0.0;
 		bool disable_cache = false;
@@ -1039,6 +1040,8 @@ struct PhoenixDagSynthPass : public Pass {
 				extra_coarse_script = strip_quotes(args[++argidx]);
 			} else if (args[argidx] == "-stats_json" && argidx + 1 < args.size()) {
 				stats_json = strip_quotes(args[++argidx]);
+			} else if (args[argidx] == "-arena_snapshot" && argidx + 1 < args.size()) {
+				arena_snapshot = strip_quotes(args[++argidx]);
 			} else {
 				break;
 			}
@@ -1407,6 +1410,19 @@ struct PhoenixDagSynthPass : public Pass {
 				ofs << "    }" << (i + 1 < unit_reports.size() ? "," : "") << "\n";
 			}
 			ofs << "  ]\n}\n";
+		}
+
+		if (!arena_snapshot.empty()) {
+			RTLIL::Module *top_m = design->module(top_id);
+			if (top_m) {
+				FlatGraphArena snap;
+				extract_arena_from_module(top_m, snap);
+				std::string snap_sha;
+				if (!snap.save_mmap(arena_snapshot, &snap_sha))
+					log_error("phoenix_dag_synth: failed to save -arena_snapshot '%s'.\n", arena_snapshot.c_str());
+				log("phoenix_dag_synth: saved zero-copy .phx_arena snapshot '%s' (nodes=%u sha256=%s)\n",
+				    arena_snapshot.c_str(), snap.num_nodes, snap_sha.substr(0, 16).c_str());
+			}
 		}
 	}
 } PhoenixDagSynthPass;

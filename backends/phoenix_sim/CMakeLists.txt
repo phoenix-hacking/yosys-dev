@@ -1,0 +1,18 @@
+yosys_backend(phoenix_sim
+	vcs_ir.cc
+	vcs_jit_compiler.cc
+	vcs_armor_essent.cc
+	vcs_slp_avx512.cc
+	vcs_partitioner.cc
+	vcs_gpu_gem.cc
+	vcs_sdf_timing.cc
+	vcs_sva_cov.cc
+	vcs_dpi_vpi.cc
+	vcs_fst_stream.cc
+	REQUIRES
+		fst
+		hierarchy
+		flatten
+		proc
+		opt
+)

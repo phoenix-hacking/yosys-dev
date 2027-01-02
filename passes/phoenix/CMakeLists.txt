@@ -21,6 +21,12 @@ yosys_pass(phoenix_asic
 	phoenix_research_r01_r03.cc
 	phoenix_research_r04_r06.cc
 	phoenix_research_r07_r08.cc
+	phoenix_simd_fraig.cc
+	phoenix_gpu_rewrite.cc
+	phoenix_supergate_lib.cc
+	phoenix_hetero_sta.cc
+	phoenix_esyn_qor.cc
+	phoenix_lagrangian_sizer.cc
 	REQUIRES
 		libparse
 		libcache

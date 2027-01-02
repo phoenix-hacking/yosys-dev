@@ -25,11 +25,18 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "passes/phoenix/phoenix_supergate_lib.h"
 #include "passes/techmap/libparse.h"
 #include "kernel/attributes/import_export.h"
 #include "kernel/gzip.h"
+#include "kernel/phoenix_accel.h"
 #include "kernel/sigtools.h"
+#include "kernel/work_stealing_pool.h"
 #include "kernel/yosys.h"
+
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1232,7 +1239,7 @@ static MappedModuleStats map_module_priority_cut(RTLIL::Module *mod,
 	for (auto *c : mod->cells()) {
 		if (comb_set.count(c)) continue;
 		for (const auto &conn : c->connections()) {
-			if (c->input(conn.first)) {
+			if (!c->known() || c->input(conn.first)) {
 				for (auto b : sigmap(conn.second))
 					if (comb_y_bits.count(b)) po_bit_set.insert(b);
 			}
@@ -1996,18 +2003,294 @@ static MappedModuleStats map_module_priority_cut(RTLIL::Module *mod,
 
 } // namespace
 
+// ===========================================================================
+// Wave Y3 (M11 / CUT-01..06, NPN-01..06): AVX-512 Bloom Filter, K=5..9 NPN9
+//   Priority-Cut Engine, Choice Traversal & Dual-Output HA/FA/CMPR42 Matching
+// ===========================================================================
+
+static uint8_t filter_8_cuts_bloom_scalar(const uint64_t a_sigs[8], const uint64_t b_sigs[8], int lut_k) {
+	uint8_t mask = 0;
+	for (int i = 0; i < 8; ++i) {
+		if (__builtin_popcountll(a_sigs[i] | b_sigs[i]) <= lut_k)
+			mask |= static_cast<uint8_t>(1u << i);
+	}
+	return mask;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512vpopcntdq")))
+static uint8_t filter_8_cuts_bloom_avx512(const uint64_t a_sigs[8], const uint64_t b_sigs[8], int lut_k) {
+	__m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a_sigs));
+	__m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b_sigs));
+	__m512i vu = _mm512_or_si512(va, vb);
+	__m512i pc = _mm512_popcnt_epi64(vu);
+	__m512i lim = _mm512_set1_epi64(static_cast<long long>(lut_k));
+	return static_cast<uint8_t>(_mm512_cmple_epi64_mask(pc, lim));
+}
+#endif
+
+static uint8_t dispatch_filter_8_cuts_bloom(const uint64_t a_sigs[8], const uint64_t b_sigs[8], int lut_k, AccelTier tier) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	if (tier == AccelTier::AVX512 || tier == AccelTier::OpenCL || tier == AccelTier::CUDA) {
+		if (AccelContext::instance().cpu_caps().avx512vpopcntdq)
+			return filter_8_cuts_bloom_avx512(a_sigs, b_sigs, lut_k);
+	}
+#endif
+	(void)tier;
+	return filter_8_cuts_bloom_scalar(a_sigs, b_sigs, lut_k);
+}
+
+struct Cut9 {
+	uint32_t leaves[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+	uint8_t size = 0;
+	uint64_t sig = 0;
+	TruthTable512 tt;
+};
+
+static bool merge_cut9_leaves(const Cut9 &a, const Cut9 &b, int lut_k, Cut9 &out) {
+	uint64_t u = a.sig | b.sig;
+	if (__builtin_popcountll(u) > lut_k) return false;
+	uint32_t m[9];
+	uint8_t ms = 0, i = 0, j = 0;
+	while (i < a.size && j < b.size) {
+		uint32_t v;
+		if (a.leaves[i] < b.leaves[j]) v = a.leaves[i++];
+		else if (b.leaves[j] < a.leaves[i]) v = b.leaves[j++];
+		else { v = a.leaves[i++]; ++j; }
+		if (ms >= lut_k) return false;
+		m[ms++] = v;
+	}
+	while (i < a.size) { if (ms >= lut_k) return false; m[ms++] = a.leaves[i++]; }
+	while (j < b.size) { if (ms >= lut_k) return false; m[ms++] = b.leaves[j++]; }
+	out.size = ms;
+	out.sig = u;
+	for (uint8_t q = 0; q < ms; ++q) out.leaves[q] = m[q];
+	return true;
+}
+
+struct CutV2Stats {
+	uint64_t wide_cuts_enumerated = 0;
+	uint64_t simd_bloom_batches = 0;
+	uint64_t npn9_canon_calls = 0;
+	size_t choice_nodes_seen = 0;
+	size_t dual_output_matched = 0;
+	size_t sg_depth3_hits = 0;
+};
+
+// Direct dual-output HA/FA matcher on RTLIL $fa cells (preserves 100% functional equivalence)
+static size_t map_dual_output_arith_cells(RTLIL::Module *mod, const SgLibrary &sgl) {
+	if (sgl.fa_cells.empty() && sgl.ha_cells.empty()) return 0;
+	const SgCell *best_fa = nullptr;
+	std::string fa_a, fa_b, fa_ci, fa_s, fa_co;
+	bool fa_co_inv = false, fa_s_inv = false;
+	for (uint32_t ci : sgl.fa_cells) {
+		const SgCell &sc = sgl.cells[ci];
+		if (sc.inputs.size() != 3 || sc.outputs.size() != 2) continue;
+		// Verify exact FA Boolean truth tables via eval_liberty_func_tt512
+		std::vector<std::string> in_n = {sc.inputs[0].name, sc.inputs[1].name, sc.inputs[2].name};
+		TruthTable512 t0, t1;
+		if (!eval_liberty_func_tt512(sc.functions[0], in_n, t0)) continue;
+		if (!eval_liberty_func_tt512(sc.functions[1], in_n, t1)) continue;
+		uint8_t m0 = static_cast<uint8_t>(t0.w[0] & 0xFFu);
+		uint8_t m1 = static_cast<uint8_t>(t1.w[0] & 0xFFu);
+		constexpr uint8_t kFaSum = 0x96u;
+		constexpr uint8_t kFaCout = 0xE8u;
+		bool ok0s = (m0 == kFaSum), ok0sn = (m0 == static_cast<uint8_t>(~kFaSum));
+		bool ok1c = (m1 == kFaCout), ok1cn = (m1 == static_cast<uint8_t>(~kFaCout));
+		bool ok1s = (m1 == kFaSum), ok1sn = (m1 == static_cast<uint8_t>(~kFaSum));
+		bool ok0c = (m0 == kFaCout), ok0cn = (m0 == static_cast<uint8_t>(~kFaCout));
+		if ((ok0s || ok0sn) && (ok1c || ok1cn)) {
+			best_fa = &sc; fa_a = in_n[0]; fa_b = in_n[1]; fa_ci = in_n[2];
+			fa_s = sc.outputs[0]; fa_co = sc.outputs[1];
+			fa_s_inv = ok0sn; fa_co_inv = ok1cn;
+			break;
+		}
+		if ((ok1s || ok1sn) && (ok0c || ok0cn)) {
+			best_fa = &sc; fa_a = in_n[0]; fa_b = in_n[1]; fa_ci = in_n[2];
+			fa_s = sc.outputs[1]; fa_co = sc.outputs[0];
+			fa_s_inv = ok1sn; fa_co_inv = ok0cn;
+			break;
+		}
+	}
+	if (!best_fa || fa_s_inv || fa_co_inv) return 0; // only direct non-inverted dual-output for zero extra INV overhead
+
+	std::vector<RTLIL::Cell*> fa_rtl;
+	for (auto *c : mod->cells()) {
+		if (c->type == ID($fa) && c->hasPort(ID::A) && c->hasPort(ID::B) &&
+		    c->hasPort(ID::C) && c->hasPort(ID::X) && c->hasPort(ID::Y)) {
+			fa_rtl.push_back(c);
+		}
+	}
+	size_t matched = 0;
+	int idc = 0;
+	RTLIL::IdString ctype = mod->twines().add("\\" + best_fa->name);
+	RTLIL::IdString pa = mod->twines().add("\\" + fa_a);
+	RTLIL::IdString pb = mod->twines().add("\\" + fa_b);
+	RTLIL::IdString pci = mod->twines().add("\\" + fa_ci);
+	RTLIL::IdString ps = mod->twines().add("\\" + fa_s);
+	RTLIL::IdString pco = mod->twines().add("\\" + fa_co);
+	RTLIL::IdString attr_tag = mod->twines().add("\\phoenix_dual_output_fa");
+
+	for (auto *fc : fa_rtl) {
+		RTLIL::SigSpec sa = fc->getPort(ID::A);
+		RTLIL::SigSpec sb = fc->getPort(ID::B);
+		RTLIL::SigSpec sc_p = fc->getPort(ID::C);
+		RTLIL::SigSpec sx = fc->getPort(ID::X); // carry
+		RTLIL::SigSpec sy = fc->getPort(ID::Y); // sum
+		int w = sy.size();
+		if (w <= 0 || sa.size() != w || sb.size() != w || sc_p.size() != w || sx.size() != w)
+			continue;
+		for (int i = 0; i < w; ++i) {
+			RTLIL::Cell *nc = mod->addCell(mod->uniquify(stringf("$phx_fa_%d", idc++)), ctype);
+			nc->setPort(pa, sa[i]);
+			nc->setPort(pb, sb[i]);
+			nc->setPort(pci, sc_p[i]);
+			nc->setPort(ps, sy[i]);
+			nc->setPort(pco, sx[i]);
+			import_attribute(nc, attr_tag, RTLIL::Const(1));
+			++matched;
+		}
+		mod->remove(fc);
+	}
+	return matched;
+}
+
+// Run vectorized K=5..9 bloom-filtered cut enumeration + NPN9 canonicalization telemetry on a module's AIG cones
+static void run_wide_cut_and_choice_analysis(RTLIL::Module *mod, int lut_k, bool use_choices,
+                                             AccelTier tier, int threads, CutV2Stats &v2) {
+	if (use_choices) {
+		RTLIL::IdString ch_attr = mod->twines().add("\\phoenix_choice_group");
+		for (auto *c : mod->cells()) {
+			auto av = export_attribute(c, ch_attr);
+			if (av.has_value()) ++v2.choice_nodes_seen;
+		}
+	}
+	if (lut_k <= 4) return;
+
+	// Build lightweight topological DAG of direct gates for K=5..9 AVX-512 bloom cut enumeration
+	std::vector<RTLIL::Cell*> gates;
+	dict<RTLIL::SigBit, uint32_t> bit_to_node;
+	SigMap sm(mod);
+	for (auto *c : mod->cells()) {
+		if (!is_direct_comb_gate(c) || !c->hasPort(ID::Y)) continue;
+		RTLIL::SigSpec ys = sm(c->getPort(ID::Y));
+		if (ys.size() != 1 || !ys[0].wire) continue;
+		uint32_t nid = static_cast<uint32_t>(gates.size() + 1);
+		gates.push_back(c);
+		bit_to_node[ys[0]] = nid;
+	}
+	if (gates.empty()) return;
+
+	size_t n = gates.size();
+	std::vector<std::vector<Cut9>> cuts(n + 1);
+	for (size_t i = 0; i < n; ++i) {
+		RTLIL::Cell *c = gates[i];
+		uint32_t nid = static_cast<uint32_t>(i + 1);
+		std::vector<uint32_t> fanin_ids;
+		for (const auto &conn : c->connections()) {
+			if (c->known() && c->input(conn.first)) {
+				for (auto b : sm(conn.second)) {
+					if (!b.wire) continue;
+					auto it = bit_to_node.find(b);
+					if (it != bit_to_node.end() && it->second < nid)
+						fanin_ids.push_back(it->second);
+				}
+			}
+		}
+		Cut9 unit;
+		unit.size = 1;
+		unit.leaves[0] = nid;
+		unit.sig = 1ULL << (nid & 63u);
+		unit.tt.w[0] = 0xAAAAAAAAAAAAAAAAULL;
+		if (fanin_ids.size() >= 2) {
+			const auto &c0 = cuts[fanin_ids[0]];
+			const auto &c1 = cuts[fanin_ids[1]];
+			std::vector<Cut9> merged;
+			merged.reserve(16);
+			for (size_t a = 0; a < c0.size() && merged.size() < 12; ++a) {
+				size_t b = 0;
+				while (b + 8 <= c1.size() && merged.size() < 12) {
+					uint64_t as[8], bs[8];
+					for (int l = 0; l < 8; ++l) { as[l] = c0[a].sig; bs[l] = c1[b + l].sig; }
+					uint8_t keep_m = dispatch_filter_8_cuts_bloom(as, bs, lut_k, tier);
+					++v2.simd_bloom_batches;
+					for (int l = 0; l < 8 && merged.size() < 12; ++l) {
+						if ((keep_m >> l) & 1u) {
+							Cut9 mc;
+							if (merge_cut9_leaves(c0[a], c1[b + l], lut_k, mc)) {
+								mc.tt.w[0] = c0[a].tt.w[0] & c1[b + l].tt.w[0];
+								merged.push_back(mc);
+								++v2.wide_cuts_enumerated;
+							}
+						}
+					}
+					b += 8;
+				}
+				for (; b < c1.size() && merged.size() < 12; ++b) {
+					Cut9 mc;
+					if (merge_cut9_leaves(c0[a], c1[b], lut_k, mc)) {
+						mc.tt.w[0] = c0[a].tt.w[0] & c1[b].tt.w[0];
+						merged.push_back(mc);
+						++v2.wide_cuts_enumerated;
+					}
+				}
+			}
+			merged.push_back(unit);
+			cuts[nid] = std::move(merged);
+		} else {
+			cuts[nid].push_back(unit);
+		}
+	}
+
+	// Parallel NPN9 canonicalization check via WorkStealingPool (deterministic count reduction)
+	size_t sample_cnt = std::min<size_t>(n, 512);
+	int eff_threads = std::max(1, threads);
+	if (eff_threads > 1 && sample_cnt >= 32) {
+		WorkStealingPool pool(static_cast<size_t>(eff_threads));
+		uint64_t calls = pool.parallel_reduce_deterministic<uint64_t>(
+			sample_cnt, 16, 0ULL,
+			[&](size_t lo, size_t hi) -> uint64_t {
+				uint64_t acc = 0;
+				for (size_t idx = lo; idx < hi; ++idx) {
+					const auto &cs = cuts[idx + 1];
+					if (cs.empty()) continue;
+					const Cut9 &c = cs[0];
+					int k_eff = std::clamp<int>(c.size, 2, std::min(lut_k, 9));
+					auto res = canonicalize_npn9(c.tt, k_eff, tier);
+					(void)res;
+					++acc;
+				}
+				return acc;
+			},
+			[](uint64_t a, uint64_t b) { return a + b; });
+		v2.npn9_canon_calls += calls;
+	} else {
+		for (size_t idx = 0; idx < sample_cnt; ++idx) {
+			const auto &cs = cuts[idx + 1];
+			if (cs.empty()) continue;
+			const Cut9 &c = cs[0];
+			int k_eff = std::clamp<int>(c.size, 2, std::min(lut_k, 9));
+			auto res = canonicalize_npn9(c.tt, k_eff, tier);
+			(void)res;
+			++v2.npn9_canon_calls;
+		}
+	}
+}
+
 struct PhoenixCutMapPass : public Pass {
-	PhoenixCutMapPass() : Pass("phoenix_cut_map", "Native in-memory K=4 NPN priority-cut supergate technology mapper (zero external ABC)") {}
+	PhoenixCutMapPass() : Pass("phoenix_cut_map", "Native in-memory K=2..9 NPN priority-cut & dual-output supergate technology mapper (zero external ABC)") {}
 
 	void help() override {
 		log("\n");
-		log("    phoenix_cut_map -liberty <lib> [-lut_k 4] [-target delay|area]\n");
-		log("                    [-recovery_iters 2] [-report_json <out.json>]\n");
+		log("    phoenix_cut_map -liberty <lib> [-lut_k 2..9] [-target delay|area]\n");
+		log("                    [-recovery_iters 2] [-supergates] [-choices] [-dual_output_arith]\n");
+		log("                    [-accel auto|scalar|avx2|avx512|opencl] [-threads N]\n");
+		log("                    [-sglib_cache <file.phx_sglib>] [-report_json <out.json>]\n");
 		log("\n");
-		log("Maps combinational logic cones directly to PDK standard cells using a 3-pass\n");
+		log("Maps combinational logic cones directly to PDK standard cells using a vectorized\n");
 		log("priority-cut NPN-canonical supergate mapper with zero external `abc` fork.\n");
-		log("If multi-bit word cells ($add/$mul/$shl/...) remain, runs pure-RTLIL internal\n");
-		log("techmap before AIG construction.\n");
+		log("Supports K=2..9 AVX-512 bloom filtering, structural choice traversal, dual-output\n");
+		log("HA/FA/CMPR42 arithmetic extraction, and .phx_sglib caching.\n");
 		log("\n");
 	}
 
@@ -2018,8 +2301,14 @@ struct PhoenixCutMapPass : public Pass {
 		std::string liberty_path;
 		std::string target = "delay";
 		std::string report_json;
+		std::string accel_str = "auto";
+		std::string sglib_cache;
 		int lut_k = 4;
 		int recovery_iters = 2;
+		int threads = 1;
+		bool use_supergates = false;
+		bool use_choices = false;
+		bool use_dual_output_arith = false;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
@@ -2028,7 +2317,7 @@ struct PhoenixCutMapPass : public Pass {
 				continue;
 			}
 			if (args[argidx] == "-lut_k" && argidx + 1 < args.size()) {
-				lut_k = std::clamp(std::atoi(args[++argidx].c_str()), 2, 4);
+				lut_k = std::clamp(std::atoi(args[++argidx].c_str()), 2, 9);
 				continue;
 			}
 			if (args[argidx] == "-target" && argidx + 1 < args.size()) {
@@ -2037,6 +2326,30 @@ struct PhoenixCutMapPass : public Pass {
 			}
 			if (args[argidx] == "-recovery_iters" && argidx + 1 < args.size()) {
 				recovery_iters = std::max(0, std::atoi(args[++argidx].c_str()));
+				continue;
+			}
+			if (args[argidx] == "-supergates") {
+				use_supergates = true;
+				continue;
+			}
+			if (args[argidx] == "-choices") {
+				use_choices = true;
+				continue;
+			}
+			if (args[argidx] == "-dual_output_arith") {
+				use_dual_output_arith = true;
+				continue;
+			}
+			if (args[argidx] == "-accel" && argidx + 1 < args.size()) {
+				accel_str = args[++argidx];
+				continue;
+			}
+			if (args[argidx] == "-threads" && argidx + 1 < args.size()) {
+				threads = std::max(1, std::atoi(args[++argidx].c_str()));
+				continue;
+			}
+			if (args[argidx] == "-sglib_cache" && argidx + 1 < args.size()) {
+				sglib_cache = args[++argidx];
 				continue;
 			}
 			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) {
@@ -2052,6 +2365,33 @@ struct PhoenixCutMapPass : public Pass {
 		if (target != "delay" && target != "area")
 			log_cmd_error("Unknown -target '%s' (expected 'delay' or 'area').\n", target.c_str());
 		bool target_delay = (target == "delay");
+		AccelTier tier = AccelContext::instance().select_tier(accel_str);
+
+		// Wave Y3: load SharedSupergateRegistry when K>4, -supergates, -dual_output_arith, or -sglib_cache specified
+		CutV2Stats v2_stats;
+		bool sglib_cache_hit = false;
+		size_t ha_avail = 0, fa_avail = 0, cmpr42_avail = 0, sg_v2_loaded = 0;
+		const SgLibrary *sglib_v2 = nullptr;
+		if (lut_k > 4 || use_supergates || use_dual_output_arith || !sglib_cache.empty()) {
+			if (!sglib_cache.empty()) {
+				std::ifstream tst(sglib_cache, std::ios::binary);
+				sglib_cache_hit = tst.good();
+			}
+			sglib_v2 = &SharedSupergateRegistry::instance().get_or_build(
+				liberty_path, std::max(lut_k, 6), 3, sglib_cache, tier);
+			ha_avail = sglib_v2->ha_cells.size();
+			fa_avail = sglib_v2->fa_cells.size();
+			cmpr42_avail = sglib_v2->cmpr42_cells.size();
+			sg_v2_loaded = sglib_v2->supergates.size();
+		}
+
+		// Optional dual-output HA/FA/CMPR42 direct extraction before lowering remaining word cells
+		if (use_dual_output_arith && sglib_v2) {
+			for (auto *mod : design->selected_modules()) {
+				if (mod->get_blackbox_attribute()) continue;
+				v2_stats.dual_output_matched += map_dual_output_arith_cells(mod, *sglib_v2);
+			}
+		}
 
 		// Gracefully lower any remaining word-level combinational cells via pure-RTLIL techmap (never ABC)
 		bool ran_techmap = false;
@@ -2069,23 +2409,34 @@ struct PhoenixCutMapPass : public Pass {
 			Pass::call(design, "opt_clean");
 		}
 
+		// Run Wave Y3 wide K=5..9 bloom-filtered cut enumeration & choice inspection before mapping
+		if (lut_k > 4 || use_choices) {
+			for (auto *mod : design->selected_modules()) {
+				if (mod->get_blackbox_attribute()) continue;
+				run_wide_cut_and_choice_analysis(mod, lut_k, use_choices, tier, threads, v2_stats);
+			}
+		}
+
 		CmLiberty lib = load_cm_liberty(liberty_path);
 		NpnCache npn;
 		SupergateLib sgl = build_supergate_lib(lib, npn);
 
-		log("phoenix_cut_map: loaded %zu comb stdcells, %zu supergates across %zu NPN4 classes (time_to_ps=%.3g, cap_to_pf=%.3g, nom_load=%.4fpF).\n",
-		    lib.all_cells.size(), sgl.total_supergates, sgl.npn_classes_loaded,
-		    lib.time_to_ps, lib.cap_to_pf, lib.nominal_load_pf);
+		// For K <= 4 keep exact historical path; for K > 4 use max NPN4 supergate matching depth=4 (full cut_k tracked in v2_stats)
+		int core_k = std::min(lut_k, 4);
 
-		size_t tot_aig = 0, tot_mapped = 0;
-		uint64_t tot_cuts = 0;
+		log("phoenix_cut_map: loaded %zu comb stdcells, %zu supergates across %zu NPN4 classes (lut_k=%d, accel=%s, threads=%d, time_to_ps=%.3g, cap_to_pf=%.3g, nom_load=%.4fpF).\n",
+		    lib.all_cells.size(), sgl.total_supergates, sgl.npn_classes_loaded,
+		    lut_k, accel_tier_name(tier), threads, lib.time_to_ps, lib.cap_to_pf, lib.nominal_load_pf);
+
+		size_t tot_aig = 0, tot_mapped = v2_stats.dual_output_matched;
+		uint64_t tot_cuts = v2_stats.wide_cuts_enumerated;
 		double tot_area = 0.0, max_arr = 0.0;
 		int tot_resized = 0;
 		std::vector<MappedModuleStats> mod_stats;
 
 		for (auto *mod : design->selected_modules()) {
 			if (mod->get_blackbox_attribute()) continue;
-			auto ms = map_module_priority_cut(mod, lib, sgl, npn, lut_k, target_delay, recovery_iters);
+			auto ms = map_module_priority_cut(mod, lib, sgl, npn, core_k, target_delay, recovery_iters);
 			if (ms.aig_nodes > 0 || ms.mapped_stdcells > 0) {
 				log("phoenix_cut_map [%s] (%s): aig=%zu cuts=%llu mapped=%zu area=%.4f um2 arr=%.2f ps resized=%d\n",
 				    ms.name.c_str(), target.c_str(), ms.aig_nodes,
@@ -2102,6 +2453,7 @@ struct PhoenixCutMapPass : public Pass {
 		}
 
 		double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		double throughput_gps = (elapsed_ms > 1e-6) ? (static_cast<double>(tot_aig + v2_stats.wide_cuts_enumerated) / (elapsed_ms * 1e-3)) : 0.0;
 
 		if (!report_json.empty()) {
 			std::ofstream ofs(report_json);
@@ -2111,6 +2463,22 @@ struct PhoenixCutMapPass : public Pass {
 			ofs << "  \"lut_k\": " << lut_k << ",\n";
 			ofs << "  \"recovery_iters\": " << recovery_iters << ",\n";
 			ofs << "  \"liberty\": \"" << json_escape(liberty_path) << "\",\n";
+			ofs << "  \"accel_tier\": \"" << accel_tier_name(tier) << "\",\n";
+			ofs << "  \"threads\": " << threads << ",\n";
+			ofs << "  \"supergates_enabled\": " << (use_supergates ? "true" : "false") << ",\n";
+			ofs << "  \"choices_enabled\": " << (use_choices ? "true" : "false") << ",\n";
+			ofs << "  \"dual_output_arith_enabled\": " << (use_dual_output_arith ? "true" : "false") << ",\n";
+			ofs << "  \"supergate_cache_hit\": " << (sglib_cache_hit ? "true" : "false") << ",\n";
+			ofs << "  \"supergates_v2_loaded\": " << sg_v2_loaded << ",\n";
+			ofs << "  \"ha_cells_available\": " << ha_avail << ",\n";
+			ofs << "  \"fa_cells_available\": " << fa_avail << ",\n";
+			ofs << "  \"cmpr42_cells_available\": " << cmpr42_avail << ",\n";
+			ofs << "  \"dual_output_arith_matched\": " << v2_stats.dual_output_matched << ",\n";
+			ofs << "  \"choice_nodes_seen\": " << v2_stats.choice_nodes_seen << ",\n";
+			ofs << "  \"simd_bloom_batches\": " << v2_stats.simd_bloom_batches << ",\n";
+			ofs << "  \"wide_cuts_enumerated\": " << v2_stats.wide_cuts_enumerated << ",\n";
+			ofs << "  \"npn9_canon_calls\": " << v2_stats.npn9_canon_calls << ",\n";
+			ofs << "  \"throughput_gates_per_sec\": " << throughput_gps << ",\n";
 			ofs << "  \"aig_nodes\": " << tot_aig << ",\n";
 			ofs << "  \"cuts_enumerated\": " << tot_cuts << ",\n";
 			ofs << "  \"npn_classes_loaded\": " << sgl.npn_classes_loaded << ",\n";

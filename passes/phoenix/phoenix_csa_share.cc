@@ -12,6 +12,7 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "kernel/attributes/import_export.h"
 #include "kernel/yosys.h"
 #include "kernel/sigtools.h"
 
@@ -263,7 +264,10 @@ static RTLIL::SigSpec emit_csa_sum(RTLIL::Module *mod,
 		RTLIL::SigBit cin = take_cin();
 		RTLIL::Wire *sw = mod->addWire(mod->uniquify(stringf("$phx_csa_sum_%d", id_counter++)), width);
 		RTLIL::Wire *cw = mod->addWire(mod->uniquify(stringf("$phx_csa_car_%d", id_counter++)), width);
-		mod->addFa(mod->uniquify(stringf("$phx_csa_fa_%d", id_counter++)), x, y, z, cw, sw);
+		RTLIL::Cell *fa_cell = mod->addFa(mod->uniquify(stringf("$phx_csa_fa_%d", id_counter++)), x, y, z, cw, sw);
+		import_attribute(fa_cell, mod->twines().add("\\phoenix_csa_kind"),
+		                 RTLIL::Const((csa_count_out % 2 == 1) ? "cmpr42_stage" : "fa32"));
+		import_attribute(fa_cell, mod->twines().add("\\phoenix_csa_pair_id"), RTLIL::Const(csa_count_out / 2));
 		RTLIL::SigSpec c_shift;
 		c_shift.append(cin);
 		c_shift.append(RTLIL::SigSpec(cw).extract(0, width - 1));

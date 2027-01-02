@@ -43,6 +43,8 @@ yosys_core(kernel
 	ffinit.h
 	ffmerge.cc
 	ffmerge.h
+	flat_arena.cc
+	flat_arena.h
 	fmt.cc
 	fmt.h
 	functional.cc
@@ -68,7 +70,10 @@ yosys_core(kernel
 	modtools.h
 	newcelltypes.cc
 	newcelltypes.h
+	packed_sig.h
 	pattern.h
+	phoenix_accel.cc
+	phoenix_accel.h
 	qcsat.cc
 	qcsat.h
 	register.cc
@@ -98,6 +103,7 @@ yosys_core(kernel
 	unused_bits.h
 	utils.h
 	version.cc
+	work_stealing_pool.h
 	yosys.cc
 	yosys_common.h
 	yosys_config.h
@@ -146,6 +152,7 @@ yosys_core(kernel
 		ff.h
 		ffinit.h
 		ffmerge.h
+		flat_arena.h
 		fmt.h
 		gzip.h
 		hashcons.h
@@ -157,6 +164,8 @@ yosys_core(kernel
 		macc.h
 		modtools.h
 		mem.h
+		packed_sig.h
+		phoenix_accel.h
 		qcsat.h
 		register.h
 		rtlil.h
@@ -172,6 +181,7 @@ yosys_core(kernel
 		twine.h
 		unused_bits.h
 		utils.h
+		work_stealing_pool.h
 		yosys.h
 		yosys_common.h
 		yw.h

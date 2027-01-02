@@ -11,6 +11,7 @@
  */
 
 #include "passes/phoenix/phoenix_analysis_mgr.h"
+#include "passes/phoenix/phoenix_hetero_sta.h"
 #include "kernel/attributes/import_export.h"
 #include "kernel/celltypes.h"
 #include "kernel/sigtools.h"
@@ -500,6 +501,69 @@ ScenarioTimingSummary run_opensta_sidecar_query(
 	return out;
 }
 
+// Wave Y4 (M12 / STA-01..06): In-process HeteroTimer backend delegating directly to Phoenix::HeteroTimer
+ScenarioTimingSummary run_hetero_sta_query(
+	RTLIL::Module *top_mod,
+	const ScenarioSpec &sc,
+	const std::string &sdc_path,
+	uint64_t design_rev,
+	bool enable_pocv = true,
+	bool enable_cppr = true,
+	bool enable_ccs = true)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	ScenarioTimingSummary out;
+	out.scenario_id = sc.scenario_id;
+	out.design_revision = design_rev;
+	if (!top_mod) {
+		out.status = "UNAVAILABLE";
+		out.query_wall_ms = tim_elapsed_ms(t0);
+		return out;
+	}
+	HeteroTimer timer;
+	auto lib_paths = split_csv_lib_paths(sc.liberty_path);
+	if (lib_paths.empty()) {
+		out.status = "UNAVAILABLE";
+		out.query_wall_ms = tim_elapsed_ms(t0);
+		return out;
+	}
+	for (const auto &lp : lib_paths) {
+		if (!timer.load_corner(lp)) {
+			out.status = "UNAVAILABLE";
+			out.query_wall_ms = tim_elapsed_ms(t0);
+			return out;
+		}
+	}
+	if (!sdc_path.empty() && fs::is_regular_file(sdc_path)) {
+		StaSdcConstraints sdc;
+		sdc.load_sdc(sdc_path, timer.corners()[0].time_to_ps, timer.corners()[0].cap_to_ff);
+		timer.set_constraints(sdc);
+	}
+	if (!sc.spef_path.empty() && fs::is_regular_file(sc.spef_path)) {
+		timer.load_spef(sc.spef_path);
+	}
+	timer.set_options(enable_pocv, enable_cppr, enable_ccs, AccelContext::instance().select_tier("auto"));
+	if (!timer.build_from_module(top_mod)) {
+		out.status = "UNAVAILABLE";
+		out.query_wall_ms = tim_elapsed_ms(t0);
+		return out;
+	}
+	timer.update_full();
+	StaReport rep = timer.summarize();
+	out.wns_setup_ps = rep.wns_setup_ps;
+	out.tns_setup_ps = rep.tns_setup_ps;
+	out.whs_hold_ps = rep.wns_hold_ps;
+	out.ths_hold_ps = (rep.wns_hold_ps < 0.0) ? rep.wns_hold_ps : 0.0;
+	out.endpoints_checked = static_cast<int>(rep.num_endpoints);
+	out.worst_slew_slack_ps = (rep.max_slew_violations == 0) ? 10.0 : -static_cast<double>(rep.max_slew_violations);
+	out.worst_cap_slack_ff = (rep.max_cap_violations == 0) ? 10.0 : -static_cast<double>(rep.max_cap_violations);
+	out.rise_worst_arrival_ps = rep.worst_path_delay_ps;
+	out.fall_worst_arrival_ps = rep.worst_path_delay_ps;
+	out.status = "OK";
+	out.query_wall_ms = tim_elapsed_ms(t0);
+	return out;
+}
+
 // TIM-07: Transitive upstream + downstream combinational timing cone affected by editing `seed_cells`
 size_t compute_invalidated_timing_cone_cells(RTLIL::Module *mod, const pool<RTLIL::Cell*> &seed_cells) {
 	if (seed_cells.empty()) return 0;
@@ -574,7 +638,8 @@ struct PhoenixTimServicePass : public Pass {
 
 	void help() override {
 		log("\n");
-		log("    phoenix_tim_service [-provider <fake|opensta>] [-sta_bin <path>] [-top <top>]\n");
+		log("    phoenix_tim_service [-backend <opensta|hetero>] [-provider <fake|opensta|hetero>]\n");
+		log("                        [-sta_bin <path>] [-top <top>]\n");
 		log("                        [-liberty <tt.lib>] [-liberty_min <ff.lib>] [-liberty_max <ss.lib>]\n");
 		log("                        [-sdc <design.sdc>] [-spef <routed.spef>] [-guard_sdc]\n");
 		log("                        [-eval_candidates] [-selftest] [-report_json <out.json>]\n");
@@ -582,12 +647,13 @@ struct PhoenixTimServicePass : public Pass {
 		log("Validates scenario timing contracts (`phoenix.tim.contract.v1`), tests fake-provider\n");
 		log("revision/disconnect/cancellation preconditions, binds SDC constraints & blocks orphan\n");
 		log("anchor deletion, tracks generation-aware `(uid, gen)` pin identity across rename/clone/\n");
-		log("delete-recreate, queries live OpenSTA 2.6.0 across corners, and evaluates non-mutating\n");
-		log("drive-strength candidates under simultaneous setup + hold + max_slew + max_cap guards.\n");
+		log("delete-recreate, queries live OpenSTA 2.6.0 or embedded HeteroTimer across corners,\n");
+		log("and evaluates non-mutating drive-strength candidates under setup/hold/slew/cap guards.\n");
 		log("\n");
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
+		std::string backend = "opensta";
 		std::string provider = "opensta";
 		std::string sta_bin = "/home/antigravity/.local/bin/sta";
 		std::string top_arg, lib_tt, lib_ff, lib_ss, sdc_path, spef_path, report_json;
@@ -597,7 +663,9 @@ struct PhoenixTimServicePass : public Pass {
 
 		size_t argidx = 1;
 		for (; argidx < args.size(); ++argidx) {
-			if (args[argidx] == "-provider" && argidx + 1 < args.size()) {
+			if (args[argidx] == "-backend" && argidx + 1 < args.size()) {
+				backend = strip_qstr(args[++argidx]);
+			} else if (args[argidx] == "-provider" && argidx + 1 < args.size()) {
 				provider = strip_qstr(args[++argidx]);
 			} else if (args[argidx] == "-sta_bin" && argidx + 1 < args.size()) {
 				sta_bin = strip_qstr(args[++argidx]);
@@ -625,6 +693,8 @@ struct PhoenixTimServicePass : public Pass {
 				break;
 			}
 		}
+		if (provider == "hetero") backend = "hetero";
+		if (backend == "hetero" && provider == "opensta") provider = "hetero";
 		extra_args(args, argidx, design, false);
 
 		auto t0 = std::chrono::steady_clock::now();
@@ -765,6 +835,8 @@ struct PhoenixTimServicePass : public Pass {
 				fk.design_revision = mon.design_revision;
 				fk.status = (top_mod && !sdc_path.empty()) ? "OK" : "UNAVAILABLE";
 				scenario_results.push_back(fk);
+			} else if (backend == "hetero") {
+				scenario_results.push_back(run_hetero_sta_query(top_mod, sc, sdc_path, mon.design_revision));
 			} else {
 				scenario_results.push_back(run_opensta_sidecar_query(top_mod, sc, sdc_path, sta_bin, mon.design_revision));
 			}
@@ -772,7 +844,7 @@ struct PhoenixTimServicePass : public Pass {
 
 		// TIM-07 & TIM-10: Non-mutating candidate resize evaluation pilot with electrical guards
 		//   Evaluates upsizing one mapped X1/X2 buffer/inverter/gate on an isolated clone (active design untouched!),
-		//   computes invalidated cone size (`TIM-07`), runs OpenSTA, and checks `setup_gain` + `hold >= 0` + `slew/cap clean`!
+		//   computes invalidated cone size (`TIM-07`), runs OpenSTA or HeteroTimer, and checks `setup_gain` + `hold >= 0` + `slew/cap clean`!
 		struct CandidatePilotResult {
 			bool executed = false;
 			bool active_design_unmutated = true;
@@ -788,7 +860,7 @@ struct PhoenixTimServicePass : public Pass {
 			bool accepted_recommendation = false;
 		} pilot;
 
-		if (eval_candidates && top_mod && !scenarios.empty() && !sdc_path.empty() && provider == "opensta") {
+		if (eval_candidates && top_mod && !scenarios.empty() && !sdc_path.empty() && (provider == "opensta" || backend == "hetero")) {
 			std::string fp_before = compute_module_analysis(top_mod, 1).sha256_digest;
 			RTLIL::Design trial_d;
 			for (auto *m : design->modules()) {
@@ -837,7 +909,9 @@ struct PhoenixTimServicePass : public Pass {
 				pilot.invalidated_cone_cells = compute_invalidated_timing_cone_cells(trial_mod, seeds);
 
 				chosen->type = trial_d.twines().add(RTLIL::escape_id(new_master));
-				auto cand_sta = run_opensta_sidecar_query(trial_mod, scenarios[0], sdc_path, sta_bin, mon.design_revision + 1);
+				auto cand_sta = (backend == "hetero")
+					? run_hetero_sta_query(trial_mod, scenarios[0], sdc_path, mon.design_revision + 1)
+					: run_opensta_sidecar_query(trial_mod, scenarios[0], sdc_path, sta_bin, mon.design_revision + 1);
 				pilot.base_wns_ps = scenario_results[0].wns_setup_ps;
 				pilot.cand_wns_ps = cand_sta.wns_setup_ps;
 				pilot.cand_whs_ps = cand_sta.whs_hold_ps;
@@ -857,8 +931,8 @@ struct PhoenixTimServicePass : public Pass {
 		double wall_ms = tim_elapsed_ms(t0);
 		bool overall_ok = selftest_passed && (!guard_sdc || sdc_sum.unresolved_anchors.empty()) && pilot.active_design_unmutated;
 
-		log("phoenix_tim_service: scenarios=%zu selftest=%d unresolved_sdc=%zu pilot_exec=%d (%.2f ms)\n",
-		    scenario_results.size(), selftest_passed ? 1 : 0, sdc_sum.unresolved_anchors.size(),
+		log("phoenix_tim_service [%s]: scenarios=%zu selftest=%d unresolved_sdc=%zu pilot_exec=%d (%.2f ms)\n",
+		    backend.c_str(), scenario_results.size(), selftest_passed ? 1 : 0, sdc_sum.unresolved_anchors.size(),
 		    pilot.executed ? 1 : 0, wall_ms);
 
 		if (!report_json.empty()) {
@@ -867,6 +941,7 @@ struct PhoenixTimServicePass : public Pass {
 			    << "  \"schema\": \"phoenix.tim.service_report.v1\",\n"
 			    << "  \"contract_schema\": \"phoenix.tim.contract.v1\",\n"
 			    << "  \"passed\": " << (overall_ok ? "true" : "false") << ",\n"
+			    << "  \"backend\": \"" << json_escape(backend) << "\",\n"
 			    << "  \"provider\": \"" << json_escape(provider) << "\",\n"
 			    << "  \"sta_binary\": \"" << json_escape(sta_bin) << "\",\n"
 			    << "  \"selftest\": {\n"

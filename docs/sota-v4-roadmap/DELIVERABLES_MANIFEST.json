@@ -1,0 +1,91 @@
+{
+  "schema": "phoenix.yosys.sota_v4_deliverables_manifest.v4",
+  "plan_version": "4.0",
+  "created_utc": "2027-01-02T16:19:00Z",
+  "total_waves": 8,
+  "total_milestones": 8,
+  "total_workstreams": 16,
+  "total_tasks": 96,
+  "waves": [
+    {
+      "wave_id": "Y17",
+      "milestone_id": "M25",
+      "title": "2D-NLDM Slew-Pareto K=8 Supergate Mapper, Multi-DAG Choices & Exact Slack Area Recovery",
+      "workstreams": ["NLD", "SGP"],
+      "task_ids": ["NLD-01", "NLD-02", "NLD-03", "NLD-04", "NLD-05", "NLD-06", "SGP-01", "SGP-02", "SGP-03", "SGP-04", "SGP-05", "SGP-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_mch_acd_map.cc", "passes/phoenix/phoenix_supergate_lib.cc"],
+      "cli_commands": ["phoenix_mch_map"],
+      "regression_tests": ["T64", "T65"]
+    },
+    {
+      "wave_id": "Y18",
+      "milestone_id": "M26",
+      "title": "Cross-Operator Fused Bit-Heap Datapath & Per-Bit Slack-Adaptive Mixed Prefix ILP",
+      "workstreams": ["BHP", "PFX"],
+      "task_ids": ["BHP-01", "BHP-02", "BHP-03", "BHP-04", "BHP-05", "BHP-06", "PFX-01", "PFX-02", "PFX-03", "PFX-04", "PFX-05", "PFX-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_bitheap_datapath.cc", "passes/phoenix/phoenix_eboost_datapath.cc"],
+      "cli_commands": ["phoenix_bitheap_datapath"],
+      "regression_tests": ["T66", "T67"]
+    },
+    {
+      "wave_id": "Y19",
+      "milestone_id": "M27",
+      "title": "Critical-Path TI-Resyn: Shannon/Davio Late-Pin Bypassing & Multi-Node Windowing",
+      "workstreams": ["TIR", "MWN"],
+      "task_ids": ["TIR-01", "TIR-02", "TIR-03", "TIR-04", "TIR-05", "TIR-06", "MWN-01", "MWN-02", "MWN-03", "MWN-04", "MWN-05", "MWN-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_tiresyn.cc", "passes/phoenix/phoenix_postmap_resyn.cc"],
+      "cli_commands": ["phoenix_tiresyn", "phoenix_postmap_resyn"],
+      "regression_tests": ["T68", "T69"]
+    },
+    {
+      "wave_id": "Y20",
+      "milestone_id": "M28",
+      "title": "iSpatial-Class Spectral (x,y) Virtual Placer, E-Layout Spatial E-Graphs, Cloning & Pin-Swap",
+      "workstreams": ["SPL", "ELY"],
+      "task_ids": ["SPL-01", "SPL-02", "SPL-03", "SPL-04", "SPL-05", "SPL-06", "ELY-01", "ELY-02", "ELY-03", "ELY-04", "ELY-05", "ELY-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_ispatial_closure.cc", "passes/phoenix/phoenix_hetero_sta.h", "passes/phoenix/phoenix_hetero_sta.cc", "passes/phoenix/phoenix_diff_phy_opt.cc"],
+      "cli_commands": ["phoenix_ispatial_closure", "phoenix_diff_phy_opt"],
+      "regression_tests": ["T70", "T71"]
+    },
+    {
+      "wave_id": "Y21",
+      "milestone_id": "M29",
+      "title": "Parallel Sharded Lowering, >64b AVX-512 Wide Buses, CoW $mem_v2 SRAMs & Stratified Multi-Clock Wheel",
+      "workstreams": ["SHD", "MEM"],
+      "task_ids": ["SHD-01", "SHD-02", "SHD-03", "SHD-04", "SHD-05", "SHD-06", "MEM-01", "MEM-02", "MEM-03", "MEM-04", "MEM-05", "MEM-06"],
+      "deliverable_files": ["backends/phoenix_sim/vcs_ir.h", "backends/phoenix_sim/vcs_ir.cc"],
+      "cli_commands": ["phoenix_vcs_compile", "phoenix_vcs_sim"],
+      "regression_tests": ["T72", "T73"]
+    },
+    {
+      "wave_id": "Y22",
+      "milestone_id": "M30",
+      "title": "Reg-Allocated 2/4-State AVX-512 JIT, Intra-Design ARMOR/Dedup/ESSENT Jumps & True SimPart 0-Barrier Multicore",
+      "workstreams": ["RJT", "SMP"],
+      "task_ids": ["RJT-01", "RJT-02", "RJT-03", "RJT-04", "RJT-05", "RJT-06", "SMP-01", "SMP-02", "SMP-03", "SMP-04", "SMP-05", "SMP-06"],
+      "deliverable_files": ["backends/phoenix_sim/vcs_jit_compiler.h", "backends/phoenix_sim/vcs_jit_compiler.cc", "backends/phoenix_sim/vcs_slp_avx512.cc", "backends/phoenix_sim/vcs_partitioner.cc", "backends/phoenix_sim/vcs_armor_essent.cc"],
+      "cli_commands": ["phoenix_vcs_compile", "phoenix_vcs_sim", "phoenix_vcs_partition"],
+      "regression_tests": ["T74", "T75"]
+    },
+    {
+      "wave_id": "Y23",
+      "milestone_id": "M31",
+      "title": "Spatial GEM Virtual-VLIW GPU Compiler, SAT-Exact +xprop=exact_sat & Dynamic UPF NLP Sim",
+      "workstreams": ["GMV", "XPR"],
+      "task_ids": ["GMV-01", "GMV-02", "GMV-03", "GMV-04", "GMV-05", "GMV-06", "XPR-01", "XPR-02", "XPR-03", "XPR-04", "XPR-05", "XPR-06"],
+      "deliverable_files": ["backends/phoenix_sim/vcs_gpu_gem.h", "backends/phoenix_sim/vcs_gpu_gem.cc", "backends/phoenix_sim/vcs_xprop_nlp.cc"],
+      "cli_commands": ["phoenix_vcs_gem", "phoenix_vcs_xprop_nlp"],
+      "regression_tests": ["T76", "T77"]
+    },
+    {
+      "wave_id": "Y24",
+      "milestone_id": "M32",
+      "title": "Coverage-Guided QF_BV CRV, Glushkov SVA + Sim-to-BMC, Full cocotb VPI & Zero-I/O VcsEngine->Synthesis PPA Signoff",
+      "workstreams": ["CRV", "PPA"],
+      "task_ids": ["CRV-01", "CRV-02", "CRV-03", "CRV-04", "CRV-05", "CRV-06", "PPA-01", "PPA-02", "PPA-03", "PPA-04", "PPA-05", "PPA-06"],
+      "deliverable_files": ["backends/phoenix_sim/vcs_sva_cov.cc", "backends/phoenix_sim/vcs_dpi_vpi.cc", "passes/phoenix/phoenix_sim_ppa_opt.cc", "integrations/openlane/phoenix_librelane_plugin.py", "tools/run_sota_v4_8wave_benchmarks.py"],
+      "cli_commands": ["phoenix_vcs_cov_report", "phoenix_sim_ppa_opt"],
+      "regression_tests": ["T78", "T79"]
+    }
+  ]
+}

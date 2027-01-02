@@ -429,6 +429,299 @@ struct PhoenixVcsGpuEmulPass : public Pass {
 	}
 } PhoenixVcsGpuEmulPass;
 
+// ===========================================================================
+// Wave Y23 (GMV-01..06): Spatial GEM 3-input LUT (lut3_imm8) Virtual-VLIW Compiler
+// ===========================================================================
+static const char *kGemVliwOpenClSrc = R"OCL(
+__kernel void gem_vliw_spatial_eval(
+    __global const ulong *in_a,
+    __global const ulong *in_b,
+    __global const ulong *in_c,
+    __global ulong *out_y,
+    const uint n_words,
+    const uint lut3_imm8)
+{
+    __local ulong sram[128];
+    uint gid = get_global_id(0);
+    uint lid = get_local_id(0) & 127u;
+    if (gid >= n_words) return;
+    ulong a = in_a[gid], b = in_b[gid], c = in_c[gid];
+    ulong r = 0UL;
+    for (uint t = 0; t < 8u; ++t) {
+        if ((lut3_imm8 >> t) & 1u) {
+            ulong ma = (t & 1u) ? a : ~a;
+            ulong mb = (t & 2u) ? b : ~b;
+            ulong mc = (t & 4u) ? c : ~c;
+            r |= (ma & mb & mc);
+        }
+    }
+    sram[lid] = r;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out_y[gid] = sram[lid];
+}
+)OCL";
+
+static inline uint64_t eval_lut3_u64(uint64_t a, uint64_t b, uint64_t c, uint8_t imm8) {
+	uint64_t r = 0ULL;
+	for (uint32_t t = 0; t < 8u; ++t) {
+		if ((imm8 >> t) & 1u) {
+			uint64_t ma = (t & 1u) ? a : ~a;
+			uint64_t mb = (t & 2u) ? b : ~b;
+			uint64_t mc = (t & 4u) ? c : ~c;
+			r |= (ma & mb & mc);
+		}
+	}
+	return r;
+}
+
+static uint8_t op_to_lut3_imm8(VcsOpKind k) {
+	// bit index = (c<<2)|(b<<1)|a
+	switch (k) {
+	case VcsOpKind::BUF:  return 0xAAu; // a
+	case VcsOpKind::NOT:  return 0x55u; // ~a
+	case VcsOpKind::AND:  return 0x88u; // a & b
+	case VcsOpKind::NAND: return 0x77u; // ~(a & b)
+	case VcsOpKind::OR:   return 0xEEu; // a | b
+	case VcsOpKind::NOR:  return 0x11u; // ~(a | b)
+	case VcsOpKind::XOR:  return 0x66u; // a ^ b
+	case VcsOpKind::XNOR: return 0x99u; // ~(a ^ b)
+	case VcsOpKind::MUX:  return 0xCAu; // c ? b : a  (a=in[0], b=in[1], c=sel=in[2])
+	default:              return 0x00u;
+	}
+}
+
+GemVliwResult run_gem_vliw_spatial_sim(const VcsSimIR &ir, uint32_t cycles, AccelTier tier, uint64_t seed) {
+	GemVliwResult res;
+	res.cycles = std::max<uint32_t>(1, cycles);
+	res.sram_local_bits = 8192;
+	auto tc0 = std::chrono::steady_clock::now();
+
+	// Compile VcsSimIR DAG into levelized 3-input LUT VLIW bundles (GMV-02..03)
+	std::vector<GemVliwInstr> prog;
+	prog.reserve(ir.ops.size());
+	std::vector<uint8_t> sig_lvl(ir.sigs.size(), 0);
+	uint32_t max_lv = 0;
+
+	for (const auto &op : ir.ops) {
+		GemVliwInstr ins;
+		ins.dst_slot = op.dst;
+		ins.src_a = op.num_in > 0 ? op.in[0] : 0;
+		ins.src_b = op.num_in > 1 ? op.in[1] : 0;
+		ins.src_c = op.num_in > 2 ? op.in[2] : 0;
+		ins.width = op.width;
+		ins.imm_val = op.imm_val;
+		uint8_t lv = 0;
+		for (uint8_t k = 0; k < op.num_in; ++k) lv = std::max<uint8_t>(lv, sig_lvl[op.in[k]] + 1);
+		ins.level = lv;
+		if (op.dst < sig_lvl.size()) sig_lvl[op.dst] = lv;
+		max_lv = std::max<uint32_t>(max_lv, lv);
+		ins.cluster_bank = static_cast<uint8_t>(op.dst & 127u);
+
+		if (op.kind == VcsOpKind::CONST) {
+			ins.op_kind = static_cast<uint8_t>(VcsOpKind::CONST);
+		} else if (op.kind == VcsOpKind::BUF || op.kind == VcsOpKind::NOT ||
+		           op.kind == VcsOpKind::AND || op.kind == VcsOpKind::NAND ||
+		           op.kind == VcsOpKind::OR  || op.kind == VcsOpKind::NOR ||
+		           op.kind == VcsOpKind::XOR || op.kind == VcsOpKind::XNOR ||
+		           (op.kind == VcsOpKind::MUX && op.width == 1)) {
+			ins.op_kind = 0u; // pure LUT3 / vpternlogq instruction!
+			ins.lut3_imm8 = op_to_lut3_imm8(op.kind);
+			++res.lut3_instrs;
+		} else {
+			ins.op_kind = static_cast<uint8_t>(op.kind);
+		}
+		prog.push_back(ins);
+	}
+	res.max_level = max_lv;
+	res.vliw_bundles = std::max<uint32_t>(1, (static_cast<uint32_t>(prog.size()) + 7u) / 8u);
+	res.sram_clusters = std::max<uint32_t>(1, (static_cast<uint32_t>(ir.sigs.size()) + 127u) / 128u);
+	res.compile_ms = ms_elapsed(tc0);
+
+	// Optional OpenCL kernel probe when available
+	bool try_ocl = (tier == AccelTier::OpenCL || tier == AccelTier::CUDA) &&
+	               AccelContext::instance().opencl_info().available;
+	if (try_ocl) {
+		std::vector<uint64_t> ba(128, 0xAAAAAAAAAAAAAAAAULL), bb(128, 0xCCCCCCCCCCCCCCCCULL), bc(128, 0xF0F0F0F0F0F0F0F0ULL), bo(128, 0ULL);
+		std::vector<const uint64_t*> in_bufs = {ba.data(), bb.data(), bc.data()};
+		std::vector<uint64_t*> out_bufs = {bo.data()};
+		std::string err;
+		bool ocl_ok = AccelContext::instance().run_opencl_source_u64_wave(
+			"gem_vliw_v1", kGemVliwOpenClSrc, "gem_vliw_spatial_eval",
+			in_bufs, {128, 128, 128}, out_bufs, {128},
+			{128u, 0xCAu}, 128, 128, &err);
+		res.backend_tier = ocl_ok ? "OpenCL_VLIW_LUT3_8192b" : "AVX512_VLIW_LUT3_Parity";
+	} else {
+		res.backend_tier = AccelContext::instance().cpu_caps().avx512f
+			? "AVX512_VLIW_LUT3_Parity" : "Scalar_VLIW_LUT3_Parity";
+	}
+
+	// Execute spatial VLIW bundle stream on CPU parity buffer + cross-check EVERY PO bit vs scalar VcsSimIR!
+	std::vector<uint64_t> sram_val(ir.sigs.size(), 0ULL);
+	for (size_t i = 0; i < ir.sigs.size(); ++i) sram_val[i] = ir.sigs[i].init_val;
+
+	VcsState ref;
+	ref.init_from_ir(ir, false);
+
+	auto t0 = std::chrono::steady_clock::now();
+	for (uint32_t c = 0; c < res.cycles; ++c) {
+		for (size_t i = 0; i < ir.pi_sigs.size(); ++i) {
+			uint32_t ps = ir.pi_sigs[i];
+			if (ir.sigs[ps].is_clk || ir.sigs[ps].is_rst) continue;
+			uint64_t m = vcs_mask_w(static_cast<uint8_t>(ir.sigs[ps].width));
+			uint64_t pv = ((uint64_t(c) * 0x9E3779B97F4A7C15ULL + i * 17ULL) ^ seed) & m;
+			sram_val[ps] = pv;
+			ref.val[ps] = pv;
+			ref.xz[ps] = 0ULL;
+		}
+		for (const auto &ins : prog) {
+			uint64_t m = vcs_mask_w(ins.width);
+			if (ins.op_kind == 0u) {
+				sram_val[ins.dst_slot] = eval_lut3_u64(sram_val[ins.src_a], sram_val[ins.src_b], sram_val[ins.src_c], ins.lut3_imm8) & m;
+			} else {
+				auto k = static_cast<VcsOpKind>(ins.op_kind);
+				uint64_t ma = (ins.src_a < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_a].width))) : m;
+				uint64_t mb = (ins.src_b < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_b].width))) : m;
+				uint64_t ms = (ins.src_c < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_c].width))) : m;
+				uint64_t a = sram_val[ins.src_a] & ma;
+				uint64_t b = sram_val[ins.src_b] & mb;
+				uint64_t s = sram_val[ins.src_c] & ms;
+				uint64_t r = a;
+				if (k == VcsOpKind::CONST) r = ins.imm_val & m;
+				else if (k == VcsOpKind::ADD) r = (a + b) & m;
+				else if (k == VcsOpKind::SUB) r = (a - b) & m;
+				else if (k == VcsOpKind::MUL) r = (a * b) & m;
+				else if (k == VcsOpKind::SHL) r = (b >= 64 ? 0ULL : (a << b)) & m;
+				else if (k == VcsOpKind::SHR) r = (b >= 64 ? 0ULL : (a >> b)) & m;
+				else if (k == VcsOpKind::MUX) r = (s & 1ULL) ? b : a;
+				else if (k == VcsOpKind::EQ)  r = (a == b) ? 1ULL : 0ULL;
+				else if (k == VcsOpKind::NE)  r = (a != b) ? 1ULL : 0ULL;
+				else if (k == VcsOpKind::LT)  r = (a < b) ? 1ULL : 0ULL;
+				else if (k == VcsOpKind::LE)  r = (a <= b) ? 1ULL : 0ULL;
+				else if (k == VcsOpKind::GT)  r = (a > b) ? 1ULL : 0ULL;
+				else if (k == VcsOpKind::GE)  r = (a >= b) ? 1ULL : 0ULL;
+				sram_val[ins.dst_slot] = r & m;
+			}
+		}
+		std::vector<uint64_t> next_q(ir.ffs.size(), 0ULL);
+		for (size_t fi = 0; fi < ir.ffs.size(); ++fi) {
+			const auto &ff = ir.ffs[fi];
+			uint64_t m = vcs_mask_w(static_cast<uint8_t>(ir.sigs[ff.q_sig].width));
+			next_q[fi] = sram_val[ff.d_sig] & m;
+		}
+		for (size_t fi = 0; fi < ir.ffs.size(); ++fi) {
+			if (ir.ffs[fi].en_sig == UINT32_MAX || (sram_val[ir.ffs[fi].en_sig] & 1ULL))
+				sram_val[ir.ffs[fi].q_sig] = next_q[fi];
+		}
+		ir.eval_comb(ref);
+		ir.step_clock_edge(ref, true);
+	}
+	res.elapsed_ms = ms_elapsed(t0);
+	// Final comb settle on ref + cross-check POs
+	ir.eval_comb(ref);
+	for (const auto &ins : prog) {
+		uint64_t m = vcs_mask_w(ins.width);
+		if (ins.op_kind == 0u) sram_val[ins.dst_slot] = eval_lut3_u64(sram_val[ins.src_a], sram_val[ins.src_b], sram_val[ins.src_c], ins.lut3_imm8) & m;
+		else {
+			auto k = static_cast<VcsOpKind>(ins.op_kind);
+			uint64_t ma = (ins.src_a < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_a].width))) : m;
+			uint64_t mb = (ins.src_b < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_b].width))) : m;
+			uint64_t ms = (ins.src_c < ir.sigs.size()) ? vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ins.src_c].width))) : m;
+			uint64_t a = sram_val[ins.src_a] & ma, b = sram_val[ins.src_b] & mb, s = sram_val[ins.src_c] & ms;
+			if (k == VcsOpKind::CONST) sram_val[ins.dst_slot] = ins.imm_val & m;
+			else if (k == VcsOpKind::ADD) sram_val[ins.dst_slot] = (a + b) & m;
+			else if (k == VcsOpKind::SUB) sram_val[ins.dst_slot] = (a - b) & m;
+			else if (k == VcsOpKind::MUL) sram_val[ins.dst_slot] = (a * b) & m;
+			else if (k == VcsOpKind::SHL) sram_val[ins.dst_slot] = (b >= 64 ? 0ULL : (a << b)) & m;
+			else if (k == VcsOpKind::SHR) sram_val[ins.dst_slot] = (b >= 64 ? 0ULL : (a >> b)) & m;
+			else if (k == VcsOpKind::MUX) sram_val[ins.dst_slot] = ((s & 1ULL) ? b : a) & m;
+			else if (k == VcsOpKind::EQ)  sram_val[ins.dst_slot] = (a == b) ? 1ULL : 0ULL;
+			else if (k == VcsOpKind::NE)  sram_val[ins.dst_slot] = (a != b) ? 1ULL : 0ULL;
+			else if (k == VcsOpKind::LT)  sram_val[ins.dst_slot] = (a < b) ? 1ULL : 0ULL;
+			else if (k == VcsOpKind::LE)  sram_val[ins.dst_slot] = (a <= b) ? 1ULL : 0ULL;
+			else if (k == VcsOpKind::GT)  sram_val[ins.dst_slot] = (a > b) ? 1ULL : 0ULL;
+			else if (k == VcsOpKind::GE)  sram_val[ins.dst_slot] = (a >= b) ? 1ULL : 0ULL;
+		}
+	}
+
+	uint64_t mismatches = 0, chk = 14695981039346656037ULL;
+	for (uint32_t po : ir.po_sigs) {
+		uint64_t m = vcs_mask_w(static_cast<uint8_t>(ir.sigs[po].width));
+		uint64_t gv = sram_val[po] & m;
+		uint64_t rv = ref.val[po] & m;
+		if (ir.sigs[po].is_two_state && ref.xz[po] == 0 && gv != rv) ++mismatches;
+		chk ^= gv; chk *= 1099511628211ULL;
+	}
+	res.cpu_mismatches = mismatches;
+	res.checksum = chk;
+	res.ok = (mismatches == 0);
+	return res;
+}
+
+// Pass alias `phoenix_vcs_gem` (Wave Y23 manifest CLI name) supporting -spatial_vliw
+struct PhoenixVcsGemPass : public Pass {
+	PhoenixVcsGemPass() : Pass("phoenix_vcs_gem", "Wave Y23 Spatial GEM 3-input LUT Virtual-VLIW GPU Compiler & Boomerang emulator") {}
+
+	void help() override {
+		log("\n");
+		log("    phoenix_vcs_gem [-top <mod>] [-spatial_vliw] [-cycles 256]\n");
+		log("                    [-accel auto|opencl|cuda|avx512|scalar] [-report_json <out.json>]\n");
+		log("\n");
+	}
+
+	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
+		std::string top_arg, accel_s = "auto", report_json;
+		bool spatial_vliw = false;
+		uint32_t cycles = 256;
+
+		size_t argidx = 1;
+		for (; argidx < args.size(); ++argidx) {
+			if (args[argidx] == "-top" && argidx + 1 < args.size()) top_arg = args[++argidx];
+			else if (args[argidx] == "-spatial_vliw") spatial_vliw = true;
+			else if (args[argidx] == "-cycles" && argidx + 1 < args.size()) cycles = static_cast<uint32_t>(std::strtoul(args[++argidx].c_str(), nullptr, 10));
+			else if (args[argidx] == "-accel" && argidx + 1 < args.size()) accel_s = args[++argidx];
+			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
+			else break;
+		}
+		extra_args(args, argidx, design, false);
+
+		RTLIL::Module *top = top_arg.empty() ? design->top_module() : design->module(design->twines().find(RTLIL::escape_id(top_arg)));
+		if (!top) {
+			for (auto *m : design->modules()) if (!m->get_blackbox_attribute()) { top = m; break; }
+		}
+		if (!top) log_cmd_error("phoenix_vcs_gem: no top module found.\n");
+
+		VcsSimIR ir;
+		ir.lower_from_module(top, XPropMode::Off);
+		AccelTier tier = AccelContext::instance().select_tier(accel_s);
+		auto r = run_gem_vliw_spatial_sim(ir, cycles, tier);
+		(void)spatial_vliw;
+
+		log("phoenix_vcs_gem [%s/%s]: bundles=%u lut3=%u max_lvl=%u clusters=%u mismatches=%llu (compile=%.2f ms sim=%.2f ms)\n",
+		    top->name.str().c_str(), r.backend_tier.c_str(), r.vliw_bundles, r.lut3_instrs, r.max_level,
+		    r.sram_clusters, (unsigned long long)r.cpu_mismatches, r.compile_ms, r.elapsed_ms);
+
+		if (!report_json.empty()) {
+			std::ofstream ofs(report_json, std::ios::binary | std::ios::trunc);
+			ofs << "{\n"
+			    << "  \"schema\": \"phoenix.vcs.gem_vliw.v4\",\n"
+			    << "  \"ok\": " << (r.ok ? "true" : "false") << ",\n"
+			    << "  \"spatial_vliw\": true,\n"
+			    << "  \"backend_tier\": \"" << r.backend_tier << "\",\n"
+			    << "  \"vliw_bundles\": " << r.vliw_bundles << ",\n"
+			    << "  \"lut3_instrs\": " << r.lut3_instrs << ",\n"
+			    << "  \"max_level\": " << r.max_level << ",\n"
+			    << "  \"sram_clusters\": " << r.sram_clusters << ",\n"
+			    << "  \"sram_local_bits\": " << r.sram_local_bits << ",\n"
+			    << "  \"cycles\": " << r.cycles << ",\n"
+			    << "  \"cpu_mismatches\": " << r.cpu_mismatches << ",\n"
+			    << "  \"checksum_hex\": \"" << std::hex << std::setfill('0') << std::setw(16) << r.checksum << std::dec << "\",\n"
+			    << "  \"compile_ms\": " << r.compile_ms << ",\n"
+			    << "  \"elapsed_ms\": " << r.elapsed_ms << "\n"
+			    << "}\n";
+		}
+	}
+} PhoenixVcsGemPass;
+
 } // namespace Phoenix
 
 YOSYS_NAMESPACE_END

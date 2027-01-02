@@ -142,8 +142,10 @@ public:
 	static constexpr int MAX_CORNERS = 10;
 
 	bool load_corner(const std::string &lib_path);
+	void add_loaded_corner(const StaCornerLib &lib) { corners_.push_back(lib); }
 	void set_constraints(const StaSdcConstraints &sdc) { sdc_ = sdc; }
 	bool load_spef(const std::string &spef_path);
+	void set_net_wire_rc_map(const std::unordered_map<std::string, StaNetRc> &net_rc_map);
 
 	void set_options(bool pocv, bool cppr, bool ccs, AccelTier tier) {
 		enable_pocv_ = pocv; enable_cppr_ = cppr; enable_ccs_ = ccs; tier_ = tier;

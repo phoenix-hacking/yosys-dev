@@ -9,6 +9,7 @@ yosys_backend(phoenix_sim
 	vcs_sva_cov.cc
 	vcs_dpi_vpi.cc
 	vcs_fst_stream.cc
+	vcs_xprop_nlp.cc
 	REQUIRES
 		fst
 		hierarchy

@@ -289,7 +289,13 @@ bool StaCornerLib::load(const std::string &lib_path) {
 	std::string txt;
 	if (!hsta_read_text(lib_path, txt)) return false;
 
-	size_t first_cell = txt.find("cell");
+	size_t first_cell = std::string::npos;
+	for (size_t p = 0; (p = txt.find("cell", p)) != std::string::npos; p += 4) {
+		bool prev_ok = (p == 0 || std::isspace(static_cast<unsigned char>(txt[p - 1])));
+		size_t q = p + 4;
+		while (q < txt.size() && std::isspace(static_cast<unsigned char>(txt[q]))) ++q;
+		if (prev_ok && q < txt.size() && txt[q] == '(') { first_cell = p; break; }
+	}
 	std::string hdr = txt.substr(0, std::min<size_t>(first_cell == std::string::npos ? 8192 : first_cell, 16384));
 	std::string hl = hsta_lower(hdr);
 	time_to_ps = (hl.find("1ps") != std::string::npos && hl.find("time_unit") < hl.find("1ps") + 32) ? 1.0 : 1000.0;
@@ -622,6 +628,13 @@ bool HeteroTimer::load_spef(const std::string &spef_path) {
 		}
 	}
 	return true;
+}
+
+void HeteroTimer::set_net_wire_rc_map(const std::unordered_map<std::string, StaNetRc> &net_rc_map) {
+	spef_nets_ = net_rc_map;
+	if (!pin_names_.empty() && !corners_.empty()) {
+		recompute_net_loads();
+	}
 }
 
 float HeteroTimer::compute_ccs_ceff(const StaNetRc &rc, float slew_in_ps) const {

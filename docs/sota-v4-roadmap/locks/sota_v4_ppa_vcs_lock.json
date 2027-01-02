@@ -1,0 +1,57 @@
+{
+  "schema": "phoenix.yosys.sota_v4_ppa_vcs_lock.v4",
+  "created_utc": "2027-01-02T16:19:00Z",
+  "sota_v3_foundation_anchor": {
+    "yosys_dev_sota_v3_commit": "97ee25df51f36d089407b1fad62e673e3f482ae9",
+    "stock_yosys_control_commit": "435977e97008578a4532da60e70f75b5e88d076d",
+    "sota_v3_math_lock_sha256": "b08eb8c0e81fbc27d2bc8edf5cd5785e95310715a8ce98db032b0d3bbed419c4",
+    "deliverables_manifest_v3_sha256": "cb839af85f623bb3ff44517e6f06049930bcc05b84fbd9b6a23c68821dd28dae",
+    "accepted_m0_m8_core_tasks": 240,
+    "accepted_r01_r08_research_tasks": 48,
+    "accepted_sota_v2_tasks": 96,
+    "accepted_sota_v3_tasks": 96,
+    "accepted_regression_tests_t0_t63": 64
+  },
+  "compiler_and_build_contract": {
+    "cxx_standard": "c++20",
+    "cxx_compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cmake_version": "cmake version 3.28.3",
+    "warning_policy": "-Wall -Wextra -Werror=unused-variable -Werror=unused-parameter -Werror=unused-function",
+    "gui_frontend_files_allowed": 0,
+    "max_build_jobs": 4
+  },
+  "ppa_timing_closure_pillars": {
+    "nldm_pareto_k8_supergates": "2D-NLDM slew-aware (arrival, slew) Pareto cut DP, K=8 wide cuts, multi-DAG AIG+MIG+XAG topological choices, dual-phase exact MFFC area recovery & bubble cancellation",
+    "fused_bitheap_and_slack_prefix": "Cross-operator mux-hoisted unified arrival-weighted bit-heap with CMPR42/ADDF/ADDH compression, Han-Carlson/hybrid slack-adaptive prefix adders & flag-direct comparators",
+    "tiresyn_shannon_and_windowing": "Generalized Shannon/Davio late-signal bypassing onto Liberty MX2 select pins, arrival-filtered multi-node SAT resubstitution & LRAT proof logging",
+    "ispatial_elayout_and_cloning": "CG spectral (x,y) virtual placer, 2D RUDY congestion detour, Manhattan Steiner RC injection into HeteroTimer, spatial e-graph MFFC refactoring, 2-means sink-clustered cloning & commutative pin-swapping"
+  },
+  "vcs_simulation_verification_pillars": {
+    "parallel_sharded_wide_cow_cdc": "Multi-threaded sharded IR lowering, native >64b AVX-512 dual-rail buses, 4KB-page CoW sparse 4-state $mem_v2 SRAMs, $dlatch & IEEE 1800 stratified multi-clock CDC scheduler",
+    "regalloc_jit_armor_and_simpart": "Linear-scan GPR-allocated 2-state & dual-rail 4-state W^X x86-64 JIT, native ESSENT block jumps, intra-design AVX-512 ARMOR/Dedup packing & full-cone SimPart persistent-pool multicore",
+    "spatial_gem_vliw_xprop_and_nlp": "Spatial GEM Virtual-VLIW 3-input LUT circuit compiler over OpenCL/AVX-512, SAT-exact reconvergent +xprop=exact_sat healer & dynamic IEEE 1801 UPF NLP checker",
+    "crv_glushkov_vpi_and_zero_io_ppa": "Glushkov-NFA SVA sequences, coverage-guided ezMiniSAT QF_BV CRV, PHXCHK01->BMC handoff, cocotb-compatible VPI callbacks & zero-I/O in-memory VcsEngine->Synthesis dynamic/glitch power optimizer"
+  },
+  "physical_and_verification_signoff_oracles": {
+    "librelane_version": "v3.1.1",
+    "openroad_version": "v2.0-17598-ga008522d8",
+    "opensta_version": "2.6.0",
+    "verilator_version": "5.020",
+    "iverilog_version": "12.0",
+    "pdk_nodes": [
+      "mock55",
+      "mock28",
+      "mock16",
+      "mock12",
+      "mock7",
+      "mock3"
+    ],
+    "readonly_production_ip_corpora": [
+      "ate",
+      "memory",
+      "pcie",
+      "dram",
+      "nvme"
+    ]
+  }
+}

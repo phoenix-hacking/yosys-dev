@@ -263,13 +263,14 @@ struct PhoenixVcsCompilePass : public Pass {
 		log("\n");
 		log("    phoenix_vcs_compile [-top <mod>] [-mode jit|native-cached|slp|repcut|gpu]\n");
 		log("                        [-xprop off|tmerge|xmerge] [-cache_dir <dir>] [-shards <N>]\n");
-		log("                        [-report_json <out.json>]\n");
+		log("                        [-parallel_lower] [-report_json <out.json>]\n");
 		log("\n");
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		std::string top_arg, mode = "jit", xprop_s = "off", cache_dir = ".phx_vcs_cache", report_json;
 		int max_shards = 256;
+		bool parallel_lower = false;
 		size_t argidx = 1;
 		for (; argidx < args.size(); ++argidx) {
 			if (args[argidx] == "-top" && argidx + 1 < args.size()) top_arg = args[++argidx];
@@ -277,6 +278,7 @@ struct PhoenixVcsCompilePass : public Pass {
 			else if (args[argidx] == "-xprop" && argidx + 1 < args.size()) xprop_s = args[++argidx];
 			else if (args[argidx] == "-cache_dir" && argidx + 1 < args.size()) cache_dir = args[++argidx];
 			else if (args[argidx] == "-shards" && argidx + 1 < args.size()) max_shards = std::atoi(args[++argidx].c_str());
+			else if (args[argidx] == "-parallel_lower") parallel_lower = true;
 			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
 			else break;
 		}
@@ -289,10 +291,15 @@ struct PhoenixVcsCompilePass : public Pass {
 		auto sess = std::make_unique<VcsCachedSession>();
 		sess->mode = mode;
 		sess->cache_dir = cache_dir;
-		if (!sess->ir.lower_from_module(top, parse_xprop(xprop_s)))
+		double par_lower_ms = 0.0;
+		bool lower_ok = parallel_lower
+			? sess->ir.lower_parallel_sharded(top, parse_xprop(xprop_s), 4, &par_lower_ms)
+			: sess->ir.lower_from_module(top, parse_xprop(xprop_s));
+		if (!lower_ok)
 			log_error("phoenix_vcs_compile: failed to lower module '%s'.\n", top->name.str().c_str());
 
 		double lower_ms = elapsed_ms_since(t0);
+		if (!parallel_lower) par_lower_ms = lower_ms;
 		bool g1_ok = sess->g1.compile(sess->ir, true);
 		bool g2_ok = true;
 		if (mode == "native-cached") {
@@ -301,9 +308,10 @@ struct PhoenixVcsCompilePass : public Pass {
 		double total_compile_ms = elapsed_ms_since(t0);
 		const auto &ar = sess->g1.armor_stats();
 
-		log("phoenix_vcs_compile [%s/%s]: sigs=%zu ops=%zu (2s=%u 4s=%u) ffs=%zu wx_jit=%d shards=%u (hit=%u rebuilt=%u) compile=%.2f ms\n",
+		log("phoenix_vcs_compile [%s/%s]: sigs=%zu ops=%zu (2s=%u 4s=%u wide=%u) mems=%zu latches=%zu ffs=%zu wx_jit=%d shards=%u (hit=%u rebuilt=%u) compile=%.2f ms\n",
 		    top->name.str().c_str(), mode.c_str(), sess->ir.sigs.size(), sess->ir.ops.size(),
-		    sess->ir.two_state_ops, sess->ir.four_state_ops, sess->ir.ffs.size(),
+		    sess->ir.two_state_ops, sess->ir.four_state_ops, sess->ir.wide_ops,
+		    sess->ir.mems.size(), sess->ir.latches.size(), sess->ir.ffs.size(),
 		    sess->g1.using_wx_jit() ? 1 : 0, sess->g2.shards_total(),
 		    sess->g2.shards_cached(), sess->g2.shards_rebuilt(), total_compile_ms);
 
@@ -318,13 +326,22 @@ struct PhoenixVcsCompilePass : public Pass {
 			    << "  \"signals\": " << sess->ir.sigs.size() << ",\n"
 			    << "  \"ops\": " << sess->ir.ops.size() << ",\n"
 			    << "  \"ffs\": " << sess->ir.ffs.size() << ",\n"
+			    << "  \"latches\": " << sess->ir.latches.size() << ",\n"
+			    << "  \"mems\": " << sess->ir.mems.size() << ",\n"
+			    << "  \"wide_ops\": " << sess->ir.wide_ops << ",\n"
+			    << "  \"parallel_lower\": " << (parallel_lower ? "true" : "false") << ",\n"
+			    << "  \"parallel_lower_ms\": " << par_lower_ms << ",\n"
 			    << "  \"two_state_ops\": " << sess->ir.two_state_ops << ",\n"
 			    << "  \"four_state_ops\": " << sess->ir.four_state_ops << ",\n"
 			    << "  \"feedback_arcs_broken\": " << sess->ir.feedback_arcs_broken << ",\n"
 			    << "  \"merkle_digest_hex\": \"" << std::hex << sess->ir.merkle_digest << std::dec << "\",\n"
 			    << "  \"wx_jit_active\": " << (sess->g1.using_wx_jit() ? "true" : "false") << ",\n"
+			    << "  \"wx4s_jit_active\": " << (sess->g1.using_wx4s_jit() ? "true" : "false") << ",\n"
 			    << "  \"wx_errno\": " << sess->g1.wx_errno() << ",\n"
 			    << "  \"jit_code_bytes\": " << sess->g1.jit_code_bytes() << ",\n"
+			    << "  \"reg_alloc_hits\": " << sess->g1.reg_alloc_hits() << ",\n"
+			    << "  \"jit_4state_ops\": " << sess->g1.jit_4state_ops() << ",\n"
+			    << "  \"essent_native_jumps\": " << sess->g1.essent_native_jumps() << ",\n"
 			    << "  \"armor_ops_before\": " << ar.ops_before << ",\n"
 			    << "  \"armor_ops_after\": " << ar.ops_after << ",\n"
 			    << "  \"armor_macro_ops_fused\": " << ar.macro_ops_fused << ",\n"
@@ -356,13 +373,14 @@ struct PhoenixVcsSimPass : public Pass {
 		log("                    [-stim <file>] [-vcd <out.vcd>] [-fst <out.fst>] [-pidx <out.pidx>]\n");
 		log("                    [-dpi_so <lib.so>] [-dpi_steps <N>] [-start_x]\n");
 		log("                    [-checkpoint_save <file>] [-checkpoint_load <file>]\n");
+		log("                    [-clocks \"clk_a:1000,clk_b:1370\"]\n");
 		log("                    [-cache_dir <dir>] [-bench_essent] [-report_json <out.json>]\n");
 		log("\n");
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		std::string top_arg, mode = "jit", xprop_s = "off", stim_p, vcd_p, fst_p, pidx_p;
-		std::string dpi_so, ckpt_save, ckpt_load, cache_dir = ".phx_vcs_cache", report_json;
+		std::string dpi_so, ckpt_save, ckpt_load, clocks_s, cache_dir = ".phx_vcs_cache", report_json;
 		uint64_t cycles = 100;
 		int threads = 1;
 		int dpi_steps = 4;
@@ -384,6 +402,7 @@ struct PhoenixVcsSimPass : public Pass {
 			else if (args[argidx] == "-dpi_steps" && argidx + 1 < args.size()) dpi_steps = std::max(1, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-checkpoint_save" && argidx + 1 < args.size()) ckpt_save = args[++argidx];
 			else if (args[argidx] == "-checkpoint_load" && argidx + 1 < args.size()) ckpt_load = args[++argidx];
+			else if (args[argidx] == "-clocks" && argidx + 1 < args.size()) clocks_s = args[++argidx];
 			else if (args[argidx] == "-cache_dir" && argidx + 1 < args.size()) cache_dir = args[++argidx];
 			else if (args[argidx] == "-start_x") start_x = true;
 			else if (args[argidx] == "-bench_essent") bench_essent = true;
@@ -434,7 +453,29 @@ struct PhoenixVcsSimPass : public Pass {
 		double rep_overhead_pct = 0.0;
 		EssentActivityTracker essent_tr;
 
-		if (!stim_p.empty()) {
+		if (!clocks_s.empty()) {
+			// Parse "clk_a:1000,clk_b:1370" into IEEE 1800 multi-clock wheel (MEM-05)
+			std::vector<VcsClockSpec> clk_specs;
+			std::istringstream css(clocks_s);
+			std::string item;
+			while (std::getline(css, item, ',')) {
+				auto col = item.find(':');
+				if (col == std::string::npos) continue;
+				VcsClockSpec sp;
+				sp.name = item.substr(0, col);
+				sp.period_ps = std::max<uint64_t>(2, std::strtoull(item.substr(col + 1).c_str(), nullptr, 10));
+				sp.next_edge_ps = sp.period_ps / 2;
+				sp.next_rising = true;
+				sp.sig_id = ir->find_sig(sp.name);
+				if (sp.sig_id == UINT32_MAX) sp.sig_id = ir->find_sig("\\" + sp.name);
+				clk_specs.push_back(std::move(sp));
+			}
+			uint64_t base_period = clk_specs.empty() ? 1000ULL : clk_specs[0].period_ps;
+			auto t0 = std::chrono::steady_clock::now();
+			ir->step_multi_clock_sim(st, clk_specs, cycles * base_period);
+			sim_ms = elapsed_ms_since(t0);
+			cycles_run = cycles;
+		} else if (!stim_p.empty()) {
 			auto cmds = load_stim_file(stim_p);
 			auto t0 = std::chrono::steady_clock::now();
 			for (const auto &cmd : cmds) {
@@ -473,6 +514,13 @@ struct PhoenixVcsSimPass : public Pass {
 			sim_ms = sr.elapsed_ms;
 			cycles_run = sr.cycles_run;
 			checksum = sr.checksum;
+		} else if (mode == "armor_intra") {
+			auto ai = run_armor_intra_design_sim(*ir, cycles, 8, true);
+			sim_ms = ai.elapsed_ms;
+			cycles_run = ai.cycles_run;
+			checksum = ai.checksum;
+			log("phoenix_vcs_sim armor_intra: backend=%s tiles=%u templates=%u dedup_saved=%u mismatches=%u\n",
+			    ai.backend.c_str(), ai.tiles_packed, ai.unique_templates, ai.dedup_ops_saved, ai.cpu_mismatches);
 		} else if (mode == "gpu") {
 			auto gr = run_gem_boomerang_emul(*ir, 512, static_cast<uint32_t>(cycles), FaultMode::None, AccelContext::instance().select_tier("auto"));
 			sim_ms = gr.elapsed_ms;
@@ -490,7 +538,6 @@ struct PhoenixVcsSimPass : public Pass {
 			cycles_run = cycles;
 		} else if (bench_essent) {
 			auto t0 = std::chrono::steady_clock::now();
-			// Keep upper domains idle to verify activity-mask skipping
 			if (!st.group_dirty.empty()) std::fill(st.group_dirty.begin(), st.group_dirty.end(), 1ULL);
 			for (uint64_t c = 0; c < cycles; ++c) {
 				eval_comb_essent(*ir, st, essent_tr);
@@ -516,7 +563,6 @@ struct PhoenixVcsSimPass : public Pass {
 			checksum = h;
 		}
 
-		// Optional DPI-C execution
 		bool dpi_ok = true;
 		int dpi_calls = 0;
 		std::string dpi_err;
@@ -525,30 +571,31 @@ struct PhoenixVcsSimPass : public Pass {
 			if (!dpi_ok) log_error("phoenix_vcs_sim: DPI-C error: %s\n", dpi_err.c_str());
 		}
 
-		// Optional CoW checkpoint save
 		double ckpt_save_ms = 0.0;
 		bool ckpt_save_ok = false;
 		if (!ckpt_save.empty()) {
 			ckpt_save_ok = vcs_save_checkpoint(ckpt_save, st, &ckpt_save_ms);
 		}
 
-		// Optional Async FST + .pidx streaming
+		uint32_t cow_dirty = 0;
+		for (const auto &m : st.mems) cow_dirty += m.count_dirty_pages();
+
 		VcsFstStats fst_st;
 		if (!fst_p.empty()) {
 			std::string eff_pidx = pidx_p.empty() ? (fst_p + ".pidx") : pidx_p;
 			fst_st = vcs_stream_fst_with_pidx(*ir, st, fst_p, eff_pidx, std::max<uint64_t>(cycles, 64));
 		}
 
-		if (stim_p.empty() && cycles >= 1 && cycles <= 100000) {
+		if (stim_p.empty() && clocks_s.empty() && cycles >= 1 && cycles <= 100000) {
 			VcsState ref_st;
 			ref_st.init_from_ir(*ir, start_x);
 			ref_scalar_ms = eval_reference_scalar_cycles(*ir, ref_st, cycles, 0xA5A5A5A5ULL);
 		}
 		double cps = (sim_ms > 1e-6) ? (static_cast<double>(cycles_run) / (sim_ms * 1e-3)) : 0.0;
 
-		log("phoenix_vcs_sim [%s/%s]: cycles=%llu sim=%.3f ms (%.2e cyc/s) wx_jit=%d checksum=0x%016llx\n",
+		log("phoenix_vcs_sim [%s/%s]: cycles=%llu sim=%.3f ms (%.2e cyc/s) wx_jit=%d cow_dirty=%u checksum=0x%016llx\n",
 		    top->name.str().c_str(), mode.c_str(), (unsigned long long)cycles_run, sim_ms, cps,
-		    g1->using_wx_jit() ? 1 : 0, (unsigned long long)checksum);
+		    g1->using_wx_jit() ? 1 : 0, cow_dirty, (unsigned long long)checksum);
 
 		if (!report_json.empty()) {
 			std::ofstream ofs(report_json, std::ios::binary | std::ios::trunc);
@@ -559,11 +606,17 @@ struct PhoenixVcsSimPass : public Pass {
 			    << "  \"xprop\": \"" << xprop_name(ir->xprop_mode) << "\",\n"
 			    << "  \"threads\": " << threads << ",\n"
 			    << "  \"cycles_run\": " << cycles_run << ",\n"
+			    << "  \"time_ps\": " << st.time_ps << ",\n"
+			    << "  \"cow_dirty_pages\": " << cow_dirty << ",\n"
 			    << "  \"compile_ms\": " << compile_ms << ",\n"
 			    << "  \"sim_ms\": " << sim_ms << ",\n"
 			    << "  \"ref_scalar_ms\": " << ref_scalar_ms << ",\n"
 			    << "  \"cycles_per_sec\": " << cps << ",\n"
 			    << "  \"wx_jit_active\": " << (g1->using_wx_jit() ? "true" : "false") << ",\n"
+			    << "  \"wx4s_jit_active\": " << (g1->using_wx4s_jit() ? "true" : "false") << ",\n"
+			    << "  \"reg_alloc_hits\": " << g1->reg_alloc_hits() << ",\n"
+			    << "  \"jit_4state_ops\": " << g1->jit_4state_ops() << ",\n"
+			    << "  \"essent_native_jumps\": " << g1->essent_native_jumps() << ",\n"
 			    << "  \"mid_cycle_barriers\": " << mid_barriers << ",\n"
 			    << "  \"replication_overhead_pct\": " << rep_overhead_pct << ",\n"
 			    << "  \"essent_skip_rate\": " << essent_tr.skip_rate() << ",\n"
@@ -588,7 +641,7 @@ struct PhoenixVcsSimPass : public Pass {
 				const auto &sg = ir->sigs[po];
 				std::string nm = (!sg.name.empty() && sg.name[0] == '\\') ? sg.name.substr(1) : sg.name;
 				ofs << "    \"" << j_esc(nm) << "\": \""
-				    << VcsSimIR::format_4state(st.val[po], st.xz[po], sg.width) << "\""
+				    << VcsSimIR::format_4state_wide(*ir, st, po) << "\""
 				    << (i + 1 < ir->po_sigs.size() ? "," : "") << "\n";
 			}
 			ofs << "  }\n}\n";

@@ -837,14 +837,14 @@ struct PhoenixPostmapResynPass : public Pass {
 	void help() override {
 		log("\n");
 		log("    phoenix_postmap_resyn [-liberty <lib>] [-craig] [-transduction]\n");
-		log("                          [-spfd_maxsat] [-lrat_out <proof.lrat>]\n");
+		log("                          [-spfd_maxsat] [-delay_mode] [-lrat_out <proof.lrat>]\n");
 		log("                          [-iters 2] [-report_json <out.json>]\n");
 		log("\n");
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		std::string liberty_path, lrat_out, report_json;
-		bool do_craig = false, do_trans = false, do_spfd = false;
+		bool do_craig = false, do_trans = false, do_spfd = false, delay_mode = false;
 		int iters = 2;
 
 		size_t argidx = 1;
@@ -853,6 +853,7 @@ struct PhoenixPostmapResynPass : public Pass {
 			else if (args[argidx] == "-craig") do_craig = true;
 			else if (args[argidx] == "-transduction") do_trans = true;
 			else if (args[argidx] == "-spfd_maxsat") do_spfd = true;
+			else if (args[argidx] == "-delay_mode") delay_mode = true;
 			else if (args[argidx] == "-lrat_out" && argidx + 1 < args.size()) lrat_out = args[++argidx];
 			else if (args[argidx] == "-iters" && argidx + 1 < args.size()) iters = std::max(1, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
@@ -1049,13 +1050,39 @@ struct PhoenixPostmapResynPass : public Pass {
 							}
 						} else if (sglib) {
 							// Solve SPFD pair coverage with 1-cell Liberty lookup via ProofCdclSat core check
+							double cur_wpd_spfd = 0.0;
+							HeteroTimer spfd_timer;
+							bool have_timer = false;
+							if (delay_mode && !liberty_path.empty() && spfd_timer.load_corner(liberty_path)) {
+								StaSdcConstraints sdc;
+								sdc.clock_period_ps = 2000.0;
+								sdc.default_input_slew_ps = 15.0;
+								sdc.default_output_load_ff = 4.0;
+								spfd_timer.set_constraints(sdc);
+								if (spfd_timer.build_from_module(mod) && spfd_timer.num_insts() > 0) {
+									spfd_timer.update_full();
+									cur_wpd_spfd = spfd_timer.summarize().worst_path_delay_ps;
+									have_timer = true;
+								}
+							}
 							uint32_t best_ci = UINT32_MAX;
 							float best_a = root.area + child.area;
+							float best_d = 1e9f;
 							for (uint32_t ci = 0; ci < sglib->cells.size(); ++ci) {
 								const auto &sc = sglib->cells[ci];
 								if (!sc.is_comb || sc.is_dual_output || sc.outputs.size() != 1) continue;
 								if (sc.num_inputs != child.ins.size() || sc.tt6.empty()) continue;
-								if ((sc.tt6[0] & msk) == neg_tt && static_cast<float>(sc.area_um2) < best_a) {
+								if ((sc.tt6[0] & msk) != neg_tt) continue;
+								if (delay_mode) {
+									float d_est = 0.0f;
+									for (const auto &ip : sc.inputs)
+										d_est = std::max(d_est, static_cast<float>(ip.d0_ps + ip.r_drive_ps_per_ff * 3.0));
+									if (d_est < best_d - 0.1f || (std::fabs(d_est - best_d) <= 0.1f && static_cast<float>(sc.area_um2) < best_a)) {
+										best_d = d_est;
+										best_a = static_cast<float>(sc.area_um2);
+										best_ci = ci;
+									}
+								} else if (static_cast<float>(sc.area_um2) < best_a) {
 									best_a = static_cast<float>(sc.area_um2);
 									best_ci = ci;
 								}
@@ -1066,6 +1093,35 @@ struct PhoenixPostmapResynPass : public Pass {
 								for (int p = 0; p < sc.num_inputs; ++p)
 									nc->setPort(RTLIL::escape_id(sc.inputs[p].name), child.ins[p]);
 								nc->setPort(RTLIL::escape_id(sc.outputs[0]), root.out);
+								if (have_timer) {
+									bool kept_ok = true;
+									// Measure live WPD with child+root detached via dummy wires
+									RTLIL::Wire *dw_r = mod->addWire(NEW_ID);
+									RTLIL::IdString root_out_id;
+									for (const auto &cn : root.cell->connections())
+										if (!root.cell->known() || root.cell->output(cn.first)) { root_out_id = cn.first; break; }
+									if (!root_out_id.empty()) {
+										RTLIL::SigSpec orig_r = root.cell->getPort(root_out_id);
+										root.cell->setPort(root_out_id, dw_r);
+										HeteroTimer tt_chk;
+										if (tt_chk.load_corner(liberty_path)) {
+											StaSdcConstraints sdc;
+											sdc.clock_period_ps = 2000.0;
+											sdc.default_input_slew_ps = 15.0;
+											sdc.default_output_load_ff = 4.0;
+											tt_chk.set_constraints(sdc);
+											if (tt_chk.build_from_module(mod) && tt_chk.num_insts() > 0) {
+												tt_chk.update_full();
+												kept_ok = (tt_chk.summarize().worst_path_delay_ps <= cur_wpd_spfd + 0.1);
+											}
+										}
+										if (!kept_ok) {
+											root.cell->setPort(root_out_id, orig_r);
+											mod->remove(nc);
+											continue;
+										}
+									}
+								}
 								mod->remove(child.cell);
 								mod->remove(root.cell);
 								++spfd_improved;
@@ -1089,10 +1145,10 @@ struct PhoenixPostmapResynPass : public Pass {
 			lrat_written = true;
 		}
 		double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-		log("phoenix_postmap_resyn: cells %zu->%zu area %.3f->%.3f craig=%zu trans=%zu spfd=%zu/%zu lrat=%d (%.2f ms)\n",
+		log("phoenix_postmap_resyn: cells %zu->%zu area %.3f->%.3f craig=%zu trans=%zu spfd=%zu/%zu delay_mode=%d lrat=%d (%.2f ms)\n",
 		    cells_before, cells_after, area_before, area_after,
 		    craig_proved, trans_removed, spfd_improved, spfd_windows,
-		    lrat_written ? 1 : 0, elapsed_ms);
+		    delay_mode ? 1 : 0, lrat_written ? 1 : 0, elapsed_ms);
 
 		if (!report_json.empty()) {
 			std::ofstream ofs(report_json);
@@ -1102,6 +1158,7 @@ struct PhoenixPostmapResynPass : public Pass {
 			    << "  \"craig_enabled\": " << (do_craig ? "true" : "false") << ",\n"
 			    << "  \"transduction_enabled\": " << (do_trans ? "true" : "false") << ",\n"
 			    << "  \"spfd_maxsat_enabled\": " << (do_spfd ? "true" : "false") << ",\n"
+			    << "  \"delay_mode\": " << (delay_mode ? "true" : "false") << ",\n"
 			    << "  \"cells_before\": " << cells_before << ",\n"
 			    << "  \"cells_after\": " << cells_after << ",\n"
 			    << "  \"area_before_um2\": " << area_before << ",\n"

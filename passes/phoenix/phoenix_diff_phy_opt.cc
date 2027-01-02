@@ -195,7 +195,7 @@ struct PhoenixDiffPhyOptPass : public Pass {
 	void help() override {
 		log("\n");
 		log("    phoenix_diff_phy_opt -liberty <lib> [-period_ps P] [-tau_ps 10]\n");
-		log("                         [-pdhg_iters 120] [-steiner] [-verify_adjoint]\n");
+		log("                         [-pdhg_iters 120] [-steiner] [-spatial] [-verify_adjoint]\n");
 		log("                         [-accel auto|avx512|scalar] [-report_json <out.json>]\n");
 		log("\n");
 	}
@@ -205,7 +205,7 @@ struct PhoenixDiffPhyOptPass : public Pass {
 		double period_ps = 1000.0;
 		float tau_ps = 10.0f;
 		int pdhg_iters = 120;
-		bool do_steiner = false, verify_adj = false;
+		bool do_steiner = false, do_spatial = false, verify_adj = false;
 
 		size_t argidx = 1;
 		for (; argidx < args.size(); ++argidx) {
@@ -214,6 +214,7 @@ struct PhoenixDiffPhyOptPass : public Pass {
 			else if (args[argidx] == "-tau_ps" && argidx + 1 < args.size()) tau_ps = std::max(0.5f, static_cast<float>(std::strtod(args[++argidx].c_str(), nullptr)));
 			else if (args[argidx] == "-pdhg_iters" && argidx + 1 < args.size()) pdhg_iters = std::max(10, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-steiner") do_steiner = true;
+			else if (args[argidx] == "-spatial") do_spatial = true;
 			else if (args[argidx] == "-verify_adjoint") verify_adj = true;
 			else if (args[argidx] == "-accel" && argidx + 1 < args.size()) accel_str = args[++argidx];
 			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
@@ -221,6 +222,9 @@ struct PhoenixDiffPhyOptPass : public Pass {
 		}
 		extra_args(args, argidx, design, false);
 		if (lib_path.empty()) log_cmd_error("phoenix_diff_phy_opt requires -liberty <lib>.\n");
+		if (do_spatial) {
+			Pass::call(design, std::vector<std::string>{"phoenix_ispatial_closure", "-liberty", lib_path, "-period_ps", std::to_string(period_ps), "-clone", "-pinswap"});
+		}
 
 		auto t0 = std::chrono::steady_clock::now();
 		AccelTier tier = AccelContext::instance().select_tier(accel_str);

@@ -629,7 +629,7 @@ struct PhoenixEboostDatapathPass : public Pass {
 	}
 
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
-		bool do_gomil = false, do_cat = false, do_ling = false;
+		bool do_gomil = false, do_cat = false, do_ling = false, use_bitheap = false;
 		int iters = 3;
 		std::string report_json;
 
@@ -638,11 +638,17 @@ struct PhoenixEboostDatapathPass : public Pass {
 			if (args[argidx] == "-gomil") do_gomil = true;
 			else if (args[argidx] == "-catalan_prefix") do_cat = true;
 			else if (args[argidx] == "-ling") do_ling = true;
+			else if (args[argidx] == "-use_bitheap") use_bitheap = true;
 			else if (args[argidx] == "-iters" && argidx + 1 < args.size()) iters = std::max(1, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
 			else break;
 		}
 		extra_args(args, argidx, design, false);
+
+		if (use_bitheap) {
+			Pass::call(design, "phoenix_bitheap_datapath -slack_prefix -flag_cmp" + (report_json.empty() ? "" : (" -report_json " + report_json)));
+			return;
+		}
 
 		auto t0 = std::chrono::steady_clock::now();
 

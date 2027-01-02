@@ -179,8 +179,8 @@ class PhoenixYosysSynthesis(Step):
         + [
             Variable(
                 "PHOENIX_SYNTH_MODE",
-                Literal["stock_clean", "fork_clean", "fork_incremental", "sota_v3_zero_abc"],
-                "Synthesis execution route: stock_clean, fork_clean, fork_incremental, or opt-in sota_v3_zero_abc.",
+                Literal["stock_clean", "fork_clean", "fork_incremental", "sota_v3_zero_abc", "sota_v4_ppa_vcs"],
+                "Synthesis execution route: stock_clean, fork_clean, fork_incremental, sota_v3_zero_abc, or opt-in sota_v4_ppa_vcs.",
                 default="stock_clean",
             ),
             Variable(
@@ -270,6 +270,10 @@ class PhoenixYosysSynthesis(Step):
         elif requested_mode == "sota_v3_zero_abc" and not binary_supports_pass(yosys_bin, "phoenix_mch_map"):
             effective_mode = "stock_clean"
             fallback_reason = "FALLBACK_SOTA_V3_PASS_UNAVAILABLE_ON_SELECTED_BINARY"
+            warn(f"Phoenix.YosysSynthesis: {fallback_reason}; falling back to stock_clean recipe.")
+        elif requested_mode == "sota_v4_ppa_vcs" and not binary_supports_pass(yosys_bin, "phoenix_ispatial_closure"):
+            effective_mode = "stock_clean"
+            fallback_reason = "FALLBACK_SOTA_V4_PASS_UNAVAILABLE_ON_SELECTED_BINARY"
             warn(f"Phoenix.YosysSynthesis: {fallback_reason}; falling back to stock_clean recipe.")
 
         cache_dir_str = self.config["PHOENIX_CACHE_DIR"]
@@ -417,6 +421,22 @@ class PhoenixYosysSynthesis(Step):
                 f'phoenix_diff_phy_opt -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -steiner -verify_adjoint',
                 "phoenix_seq_sodc_icg -icg -sodc -glitch_balance",
                 "phoenix_ot_mbff_cvar -mbff -cvar_ssta",
+            ])
+        elif effective_mode == "sota_v4_ppa_vcs":
+            du_args = " ".join(f"-dont_use {c}" for c in dont_use_sorted)
+            lrat_out = step_dir / "sota_v4.lrat"
+            def_out = step_dir / "sota_v4.def"
+            lines.extend([
+                "opt -fast",
+                "memory",
+                "opt_clean",
+                f'phoenix_bitheap_datapath -liberty "{primary_lib}" -use_cmpr42 -slack_prefix -flag_cmp',
+                f'dfflibmap -liberty "{primary_lib}" {du_args}',
+                f'phoenix_mch_map -liberty "{primary_lib}" -sota_v4 -lut_k 8 -target delay',
+                f'phoenix_tiresyn -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -shannon -multi_node -lrat_out "{lrat_out}"',
+                f'phoenix_ispatial_closure -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -elayout -clone -pinswap -def_out "{def_out}"',
+                f'phoenix_diff_phy_opt -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -steiner',
+                f'phoenix_sim_ppa_opt -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -cycles 128 -sdf_glitches -icg_bank',
             ])
         else:
             du_args = " ".join(f"-dont_use {c}" for c in dont_use_sorted)

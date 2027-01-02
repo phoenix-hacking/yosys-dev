@@ -37,6 +37,10 @@ yosys_pass(phoenix_asic
 	phoenix_seq_sodc_icg.cc
 	phoenix_ot_mbff_cvar.cc
 	phoenix_proof_cert.cc
+	phoenix_bitheap_datapath.cc
+	phoenix_tiresyn.cc
+	phoenix_ispatial_closure.cc
+	phoenix_sim_ppa_opt.cc
 	REQUIRES
 		libparse
 		libcache

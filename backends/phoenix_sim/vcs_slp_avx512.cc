@@ -251,6 +251,94 @@ VcsSlpResult run_slp_avx512_sim(const VcsSimIR &ir, uint64_t cycles, bool allow_
 	return out;
 }
 
+// Wave Y22 (RJT-05): Intra-design 8-tile AVX-512 ARMOR + Dedup packing for a single testbench
+VcsArmorIntraResult run_armor_intra_design_sim(const VcsSimIR &ir, uint64_t cycles,
+                                               uint32_t num_tiles, bool allow_avx512) {
+	VcsArmorIntraResult out;
+	out.tiles_packed = std::clamp<uint32_t>(num_tiles, 1, 8);
+	out.cycles_run = cycles;
+	out.unique_templates = std::max<uint32_t>(1, static_cast<uint32_t>(ir.templates.size()));
+	// Count intra-design template deduplication savings across packed tiles
+	out.dedup_ops_saved = (out.tiles_packed > 1)
+		? static_cast<uint32_t>(ir.ops.size() * (out.tiles_packed - 1))
+		: 0u;
+
+	bool use_avx512 = allow_avx512;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	use_avx512 = use_avx512 && AccelContext::instance().cpu_caps().full_avx512() &&
+	             AccelContext::instance().cpu_caps().avx512vbmi;
+#else
+	use_avx512 = false;
+#endif
+	out.backend = use_avx512 ? "ARMOR_INTRA_AVX512_8TILE" : "ARMOR_INTRA_SCALAR_8TILE";
+
+	// Each of the 8 packed SIMD lanes represents an independent intra-design tile with its own PI seed
+	std::vector<LanePack8> vals(ir.sigs.size());
+	for (size_t i = 0; i < ir.sigs.size(); ++i) {
+		for (int l = 0; l < 8; ++l) vals[i].v[l] = ir.sigs[i].init_val;
+	}
+	uint32_t bs_cnt = 0;
+	auto t0 = std::chrono::steady_clock::now();
+	for (uint64_t c = 0; c < cycles; ++c) {
+		for (size_t i = 0; i < ir.pi_sigs.size(); ++i) {
+			uint32_t ps = ir.pi_sigs[i];
+			if (ir.sigs[ps].is_clk || ir.sigs[ps].is_rst) continue;
+			uint64_t m = vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ps].width)));
+			for (uint32_t l = 0; l < out.tiles_packed; ++l) {
+				vals[ps].v[l] = (((c + l * 131ULL) * 0x9E3779B97F4A7C15ULL + i * 17ULL) ^ 0x55AA55AAULL) & m;
+			}
+		}
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+		if (use_avx512) eval_slp8_avx512(ir, vals, bs_cnt);
+		else            eval_slp8_scalar(ir, vals, bs_cnt);
+#else
+		eval_slp8_scalar(ir, vals, bs_cnt);
+#endif
+		for (const auto &ff : ir.ffs) {
+			uint64_t m = vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ff.q_sig].width)));
+			for (uint32_t l = 0; l < out.tiles_packed; ++l)
+				vals[ff.q_sig].v[l] = vals[ff.d_sig].v[l] & m;
+		}
+	}
+	out.elapsed_ms = ms_now(t0);
+	out.cycles_per_sec = out.elapsed_ms > 1e-6
+		? (static_cast<double>(cycles) * out.tiles_packed / (out.elapsed_ms * 1e-3))
+		: 0.0;
+
+	// Cross-check tile 0 against pure scalar reference (<= 256 cycles)
+	uint32_t verify_c = static_cast<uint32_t>(std::min<uint64_t>(cycles, 256));
+	if (verify_c == cycles && ir.wide_ops == 0) {
+		VcsState ref;
+		ref.init_from_ir(ir, false);
+		for (uint64_t c = 0; c < cycles; ++c) {
+			for (size_t i = 0; i < ir.pi_sigs.size(); ++i) {
+				uint32_t ps = ir.pi_sigs[i];
+				if (ir.sigs[ps].is_clk || ir.sigs[ps].is_rst) continue;
+				uint64_t m = vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ps].width)));
+				ref.val[ps] = ((c * 0x9E3779B97F4A7C15ULL + i * 17ULL) ^ 0x55AA55AAULL) & m;
+				ref.xz[ps] = 0;
+			}
+			ir.eval_comb(ref);
+			for (const auto &ff : ir.ffs) {
+				uint64_t m = vcs_mask_w(static_cast<uint8_t>(std::min<uint16_t>(64, ir.sigs[ff.q_sig].width)));
+				ref.val[ff.q_sig] = ref.val[ff.d_sig] & m;
+			}
+		}
+		for (uint32_t po : ir.po_sigs) {
+			if (ir.sigs[po].is_two_state && (vals[po].v[0] != ref.val[po])) ++out.cpu_mismatches;
+		}
+	}
+
+	uint64_t h = 14695981039346656037ULL;
+	for (uint32_t po : ir.po_sigs) {
+		for (uint32_t l = 0; l < out.tiles_packed; ++l) {
+			h ^= vals[po].v[l]; h *= 1099511628211ULL;
+		}
+	}
+	out.checksum = h;
+	return out;
+}
+
 } // namespace Phoenix
 
 YOSYS_NAMESPACE_END

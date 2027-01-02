@@ -2458,4 +2458,78 @@ assert r8["schema"] == "phoenix.r08.stable_eco.v1" and r8["passed"] is True and 
 print("  T30 PASS:", {"r07_faults": f"{r7['faults_passed']}/{r7['faults_total']}", "r07_prop": r7p["publish_status"], "r08_winner": r8["selected_candidate"]})
 PY
 
-echo "ALL 31/31 PHOENIX YOSYS-DEV TESTS (T0-T30) PASSED"
+echo "[T31] Engine v0.9a/3a phoenix_upf against mock3_reference.upf + mock7 ASAP7 PMK + keep survival..."
+cat > "$TMP_DIR/t31_upf.v" <<'EOF'
+module core_sub(input clk, input rst_n, input a, output reg y);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) y <= 1'b0;
+    else y <= ~a;
+  end
+endmodule
+module accel_sub(input clk, input rst_n, input a, output reg y);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) y <= 1'b0;
+    else y <= a;
+  end
+endmodule
+module top_t31(input clk, input rst_n, input din, output dout);
+  wire w_aon, w_core, w_accel;
+  reg aon_q;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) aon_q <= 1'b0;
+    else aon_q <= din ^ w_accel;
+  end
+  assign w_aon = aon_q;
+  core_sub u_core(.clk(clk), .rst_n(rst_n), .a(w_aon), .y(w_core));
+  accel_sub u_accel(.clk(clk), .rst_n(rst_n), .a(w_core), .y(w_accel));
+  assign dout = w_accel;
+endmodule
+EOF
+MOCK3_UPF="/home/antigravity/phoenix-hacking/pdks/mock3/prtech/upf/mock3_reference.upf"
+MOCK3_LIB_GZ="/home/antigravity/phoenix-hacking/pdks/mock3/IP/STD_cell/mock3_stdcell_rvt/liberty/mock3_stdcell_rvt_tt_0p70v_25c.lib.gz"
+MOCK3_PMK_GZ="/home/antigravity/phoenix-hacking/pdks/mock3/IP/STD_cell/mock3_pmk/liberty/mock3_pmk_tt_0p70v_25c.lib.gz"
+MOCK7_UPF="/home/antigravity/phoenix-hacking/pdks/mock7/prtech/upf/mock7_reference.upf"
+gzip -dc "$MOCK3_LIB_GZ" > "$TMP_DIR/t31_mock3.lib"
+gzip -dc "$MOCK3_PMK_GZ" > "$TMP_DIR/t31_mock3_pmk.lib"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t31_upf.v;
+  read_liberty -lib -overwrite -ignore_miss_dir $TMP_DIR/t31_mock3_pmk.lib;
+  hierarchy -check -top top_t31;
+  proc;
+  phoenix_upf -upf $MOCK3_UPF -node mock3 -insert_headersw 2 -report_json $TMP_DIR/t31_mock3.json;
+  opt_clean;
+  techmap;
+  dfflibmap -liberty $TMP_DIR/t31_mock3.lib;
+  phoenix_cut_map -liberty $TMP_DIR/t31_mock3.lib;
+  write_verilog -noattr $TMP_DIR/t31_mock3_mapped.v;
+"
+"$YOSYS_BIN" -q -p "
+  read_verilog $TMP_DIR/t31_upf.v;
+  hierarchy -check -top top_t31;
+  proc;
+  phoenix_upf -upf $MOCK7_UPF -node mock7 -insert_headersw 2 -report_json $TMP_DIR/t31_mock7.json;
+  write_verilog -noattr $TMP_DIR/t31_mock7.v;
+"
+python3 - "$TMP_DIR/t31_mock3.json" "$TMP_DIR/t31_mock3_mapped.v" "$TMP_DIR/t31_mock7.json" "$TMP_DIR/t31_mock7.v" <<'PY'
+import json, sys
+r3 = json.load(open(sys.argv[1]))
+v3 = open(sys.argv[2]).read()
+r7 = json.load(open(sys.argv[3]))
+v7 = open(sys.argv[4]).read()
+for label, r in [("mock3", r3), ("mock7", r7)]:
+    assert r["domains"] == 3 and r["pst_states"] == 4, (label, r)
+    assert r["isolo_inserted"] >= 1, (label, r)
+    assert r["lvlhl_inserted"] >= 1, (label, r)
+    assert r["lvllh_inserted"] >= 1, (label, r)
+    assert r["aobuf_inserted"] >= 1, (label, r)
+    assert r["srdff_inserted"] >= 1, (label, r)
+    assert r["headersw_inserted"] == 2, (label, r)
+    assert r["unprotected_crossings_after"] == 0, (label, r)
+for tok in ["gt3_pmk_isolo_x2_rvt", "gt3_pmk_lvlhl_x2_rvt", "gt3_pmk_lvllh_x2_rvt", "gt3_pmk_aobuf_x2_rvt", "gt3_pmk_srdffrnq_x1_rvt", "gt3_pmk_headersw_x4_rvt"]:
+    assert tok in v3, f"Missing {tok} after phoenix_cut_map!"
+for tok in ["ISOLOx2_ASAP7_pmk_R", "LVLHLx2_ASAP7_pmk_R", "LVLLHx2_ASAP7_pmk_R", "AOBUFx2_ASAP7_pmk_R", "SRDFFRNQx1_ASAP7_pmk_R", "HEADERSWx4_ASAP7_pmk_R"]:
+    assert tok in v7, f"Missing {tok} in mock7 UPF output!"
+print("  T31 PASS:", {"mock3": {k: r3[k] for k in ["isolo_inserted","lvlhl_inserted","lvllh_inserted","aobuf_inserted","srdff_inserted","headersw_inserted"]}, "mock7_hdrsw": r7["headersw_inserted"]})
+PY
+
+echo "ALL 32/32 PHOENIX YOSYS-DEV TESTS (T0-T31) PASSED"

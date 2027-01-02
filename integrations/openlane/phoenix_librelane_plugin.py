@@ -871,6 +871,10 @@ def apply_validated_openroad_physical_eco(
     rt_min_layer: str = "MET1",
     rt_max_layer: str = "MET6",
     inject_fault: Literal["none", "mid_edit", "legalize", "timing", "route"] = "none",
+    extra_liberties_tt: list[str | os.PathLike[str]] | None = None,
+    extra_liberties_min: list[str | os.PathLike[str]] | None = None,
+    extra_liberties_max: list[str | os.PathLike[str]] | None = None,
+    upf_const_pins: dict[str, int] | None = None,
     openroad_bin: str | None = None,
     sta_bin: str | None = None,
     yosys_bin: str | None = None,
@@ -1019,8 +1023,10 @@ write_spef "{eco_spef}"
     timing_fault_cmd = 'error "INJECTED_TIMING_FAILURE"' if inject_fault == "timing" else ""
     route_fault_cmd = 'error "INJECTED_ROUTE_FAILURE"' if inject_fault == "route" else ""
 
+    extra_tt_paths = [StdPath(p).resolve() for p in (extra_liberties_tt or []) if StdPath(p).is_file()]
     tcl = "\n".join([
         f'read_liberty "{lib_tt_p}"',
+        *[f'read_liberty "{ep}"' for ep in extra_tt_paths],
         f'read_db "{work_odb}"',
         f'read_sdc "{sdc_p}"',
         "set db [ord::get_db]",
@@ -1092,26 +1098,431 @@ write_spef "{eco_spef}"
     ])
     eco_tcl.write_text(tcl + "\n", encoding="utf-8")
 
-    try:
-        proc = subprocess.run(
-            [resolved_or, "-no_init", "-exit", str(eco_tcl)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=240,
-        )
-    except subprocess.TimeoutExpired:
-        return _rollback("OPENROAD_TIMEOUT", "OpenROAD physical ECO timed out after 240s")
+    # 2b. When UPF multi-domain pins are active, use OpenROAD Python API to preserve
+    # exact PMK FIRM status, exact filler positions, and copied dbAccessPoints for equal-width
+    # functional cell replacements (avoids STA-1000 swapMaster rejection and slow PA re-run).
+    use_upf_py_eco = bool(upf_const_pins)
+    if use_upf_py_eco:
+        eco_py = out_p / "apply_eco.py"
+        eco_guide = out_p / "eco.guide"
+        eco_clean_guide = out_p / "eco_clean.guide"
+        all_tt_list = [str(lib_tt_p), *[str(ep) for ep in extra_tt_paths]]
+        rcx_resolved = str(StdPath(rcx_rules).resolve()) if (rcx_rules and StdPath(rcx_rules).is_file()) else ""
+        eco_cfg = {
+            "work_odb": str(work_odb),
+            "final_odb": str(final_odb),
+            "post_pnl": str(post_pnl),
+            "eco_spef": str(eco_spef),
+            "drc_rpt": str(drc_rpt),
+            "pre_locs_p": str(pre_locs_p),
+            "post_locs_p": str(post_locs_p),
+            "eco_guide": str(eco_guide),
+            "eco_clean_guide": str(eco_clean_guide),
+            "sdc_p": str(sdc_p),
+            "libs_tt": all_tt_list,
+            "rcx_rules": rcx_resolved,
+            "rt_min_layer": rt_min_layer,
+            "rt_max_layer": rt_max_layer,
+            "inject_fault": inject_fault,
+            "removed": removed_list,
+            "added": added_list,
+            "replaced": replaced_list,
+            "reconnected": reconn_list,
+        }
+        eco_cfg_p = out_p / "eco_cfg.json"
+        eco_cfg_p.write_text(json.dumps(eco_cfg, indent=2) + "\n", encoding="utf-8")
+        eco_py.write_text(
+            f"""import json
+import sys
+from pathlib import Path
+import odb
+from openroad import Design, Tech
 
-    if proc.returncode != 0 or not final_odb.is_file() or not post_pnl.is_file():
-        f_stage = (
-            "MID_EDIT" if inject_fault == "mid_edit"
-            else "LEGALIZE" if inject_fault == "legalize"
-            else "TIMING" if inject_fault == "timing"
-            else "ROUTE" if inject_fault == "route"
-            else "OPENROAD_ECO"
+cfg = json.loads(Path({str(eco_cfg_p)!r}).read_text(encoding="utf-8"))
+tech = Tech()
+for lp in cfg["libs_tt"]:
+    tech.readLiberty(lp)
+design = Design(tech)
+design.readDb(cfg["work_odb"])
+design.evalTclString('set_thread_count 4; read_sdc "' + cfg["sdc_p"] + '"')
+
+db = design.getTech().getDB()
+block = design.getBlock()
+ot = db.getTech()
+
+def _is_filler(inst):
+    ms = inst.getMaster()
+    mn = ms.getName()
+    return ms.isFiller() or inst.getName().startswith("FILLER_") or mn.upper().startswith("FILL")
+
+def _dump_locs(path_s):
+    lines = []
+    for inst in block.getInsts():
+        if inst.isPlaced() and not _is_filler(inst):
+            x, y = inst.getLocation()
+            lines.append(f"{{inst.getName()}}|{{inst.getOrient()}}|{{x}}|{{y}}|{{inst.getMaster().getName()}}")
+    Path(path_s).write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+
+_dump_locs(cfg["pre_locs_p"])
+
+if cfg["inject_fault"] == "mid_edit":
+    print("PHOENIX_ECO_FAULT: injected mid_edit abort", flush=True)
+    raise RuntimeError("INJECTED_MID_EDIT_FAILURE")
+
+filler_masters = []
+for lib in db.getLibs():
+    for ms in lib.getMasters():
+        nm = ms.getName()
+        if ms.isFiller() or nm.upper().startswith("FILL"):
+            filler_masters.append(nm)
+
+saved_fillers = []
+for inst in list(block.getInsts()):
+    mn = inst.getMaster().getName()
+    if _is_filler(inst):
+        saved_fillers.append((inst.getName(), mn, inst.getLocation(), inst.getOrient()))
+        odb.dbInst.destroy(inst)
+    elif "pmk" in mn.lower():
+        inst.setPlacementStatus("FIRM")
+
+dirty_nets = []
+width_changed = False
+for ent in cfg["removed"]:
+    cname = str(ent.get("cell", ent) if isinstance(ent, dict) else ent).lstrip("\\\\")
+    inst = block.findInst(cname) if cname else None
+    if inst is not None:
+        for it in inst.getITerms():
+            n = it.getNet()
+            if n is not None and n.getSigType() == "SIGNAL":
+                dirty_nets.append(n)
+        odb.dbInst.destroy(inst)
+
+for ent in cfg["added"]:
+    if isinstance(ent, dict) and ent.get("cell") and ent.get("type"):
+        cname = str(ent["cell"]).lstrip("\\\\")
+        mname = str(ent["type"]).lstrip("\\\\")
+        ms = db.findMaster(mname)
+        if ms is not None and block.findInst(cname) is None:
+            odb.dbInst.create(block, ms, cname)
+            width_changed = True
+
+for ent in cfg["replaced"]:
+    if isinstance(ent, dict) and ent.get("cell") and ent.get("new_type"):
+        cname = str(ent["cell"]).lstrip("\\\\")
+        new_mname = str(ent["new_type"]).lstrip("\\\\")
+        old_i = block.findInst(cname)
+        new_m = db.findMaster(new_mname)
+        if old_i is None or new_m is None:
+            raise RuntimeError(f"ECO replace missing inst={{cname}} or master={{new_mname}}")
+        old_w = old_i.getMaster().getWidth()
+        if new_m.getWidth() != old_w:
+            width_changed = True
+        lx, ly = old_i.getLocation()
+        lo = old_i.getOrient()
+        ls = old_i.getPlacementStatus()
+        conns = []
+        old_aps = {{}}
+        for it in old_i.getITerms():
+            pn = it.getMTerm().getName()
+            net = it.getNet()
+            if net is not None:
+                conns.append((pn, net))
+                if net.getSigType() == "SIGNAL":
+                    dirty_nets.append(net)
+            aps = it.getPrefAccessPoints()
+            if aps:
+                ap = aps[0]
+                _dirs = [_d for _d in ("EAST", "WEST", "NORTH", "SOUTH", "UP", "DOWN") if ap.hasAccess(_d)]
+                old_aps[pn] = (ap.getPoint(), ap.getLayer().getName(), ap.getLowType(), ap.getHighType(), _dirs)
+        odb.dbInst.destroy(old_i)
+        ni = odb.dbInst.create(block, new_m, cname)
+        ni.setOrient(lo)
+        ni.setLocation(lx, ly)
+        ni.setPlacementStatus(ls)
+        for pn, net in conns:
+            nit = ni.findITerm(pn)
+            if nit is not None:
+                nit.connect(net)
+        for it in ni.getITerms():
+            mt = it.getMTerm()
+            pn = mt.getName()
+            if pn in old_aps:
+                pt, lyr_n, lt, ht, _dirs = old_aps[pn]
+                mp = mt.getMPins()[0]
+                nap = odb.dbAccessPoint.create(block, mp, 0)
+                nap.setPoint(odb.Point(pt[0], pt[1]))
+                nap.setLayer(ot.findLayer(lyr_n))
+                nap.setLowType(lt)
+                nap.setHighType(ht)
+                for _d in _dirs:
+                    nap.setAccess(True, _d)
+                for tv in ot.getVias():
+                    if tv.getBottomLayer().getName() == lyr_n:
+                        nap.addTechVia(1, tv)
+                        break
+                it.setAccessPoint(mp, nap)
+
+for ent in cfg["reconnected"]:
+    if isinstance(ent, dict) and ent.get("net"):
+        n = block.findNet(str(ent["net"]).lstrip("\\\\"))
+        if n is not None:
+            dirty_nets.append(n)
+
+if cfg["inject_fault"] == "legalize":
+    raise RuntimeError("INJECTED_LEGALIZE_FAILURE")
+
+if width_changed:
+    design.evalTclString("set_placement_padding -global -left 0 -right 0; detailed_placement; check_placement -verbose")
+else:
+    design.evalTclString("check_placement -verbose")
+
+inv_rc = 0
+seen_dn = set()
+for dn in dirty_nets:
+    if dn.getName() not in seen_dn:
+        seen_dn.add(dn.getName())
+        if dn.getWire() is not None:
+            inv_rc += 1
+print(f"PHOENIX_ECO_INVALIDATED_RC_NETS={{inv_rc}}", flush=True)
+
+if cfg["inject_fault"] == "timing":
+    raise RuntimeError("INJECTED_TIMING_FAILURE")
+if cfg["inject_fault"] == "route":
+    raise RuntimeError("INJECTED_ROUTE_FAILURE")
+
+# Clear signal wires so detailed_route routes cleanly from fresh guides
+for net in block.getNets():
+    if not net.isSpecial():
+        w = net.getWire()
+        if w is not None:
+            odb.dbWire.destroy(w)
+
+is_m_naming = ot.findLayer("M2") is not None
+if is_m_naming:
+    grt_bot = "M2"
+    top_l = cfg["rt_max_layer"] if ot.findLayer(cfg["rt_max_layer"]) is not None else "M8"
+    drt_bot = "M1" if ot.findLayer("M0") is not None else "M2"
+else:
+    grt_bot = "MET2"
+    top_l = cfg["rt_max_layer"] if ot.findLayer(cfg["rt_max_layer"]) is not None else "MET5"
+    drt_bot = "MET1"
+
+design.evalTclString(
+    f'set_routing_layers -signal {{grt_bot}}-{{top_l}} -clock {{grt_bot}}-{{top_l}}; '
+    f'global_route -guide_file "{{cfg["eco_guide"]}}" -congestion_iterations 20 -allow_congestion'
+)
+gtxt = Path(cfg["eco_guide"]).read_text(encoding="utf-8").splitlines()
+Path(cfg["eco_clean_guide"]).write_text(
+    "\\n".join(ln for ln in gtxt if not ln.endswith((" BPR", " M0"))) + "\\n",
+    encoding="utf-8",
+)
+
+top_layer_obj = ot.findLayer(top_l)
+top_rlev = top_layer_obj.getRoutingLevel() if top_layer_obj is not None else 999
+for lyr in ot.getLayers():
+    if lyr.getType() == "ROUTING" and lyr.getRoutingLevel() > top_rlev:
+        tg = block.findTrackGrid(lyr)
+        if tg is not None:
+            odb.dbTrackGrid.destroy(tg)
+    elif lyr.getName() in ("RDL", "Pad"):
+        tg = block.findTrackGrid(lyr)
+        if tg is not None:
+            odb.dbTrackGrid.destroy(tg)
+
+all_have_aps = True
+for inst in block.getInsts():
+    if _is_filler(inst):
+        continue
+    for it in inst.getITerms():
+        n = it.getNet()
+        if n is not None and not n.isSpecial() and n.getSigType() in ("SIGNAL", "CLOCK"):
+            if len(it.getPrefAccessPoints()) == 0:
+                all_have_aps = False
+                break
+    if not all_have_aps:
+        break
+
+if is_m_naming and ot.findLayer("M0") is None:
+    saved_tgs = []
+    for lyr in ot.getLayers():
+        if lyr.getType() == "ROUTING" and (lyr.getRoutingLevel() > 3 or lyr.getName() in ("BPR", "M0")):
+            tg = block.findTrackGrid(lyr)
+            if tg is not None:
+                if lyr.getRoutingLevel() <= top_rlev and lyr.getName() not in ("BPR", "M0", "RDL", "Pad"):
+                    xs = [tg.getGridPatternX(i) for i in range(tg.getNumGridPatternsX())]
+                    ys = [tg.getGridPatternY(i) for i in range(tg.getNumGridPatternsY())]
+                    saved_tgs.append((lyr, xs, ys))
+                odb.dbTrackGrid.destroy(tg)
+    design.evalTclString(f'pin_access -bottom_routing_layer {{drt_bot}} -top_routing_layer M3 -min_access_points 1')
+    for lyr, xs, ys in saved_tgs:
+        ntg = odb.dbTrackGrid.create(block, lyr)
+        for o, c, s in xs:
+            ntg.addGridPatternX(o, c, s)
+        for o, c, s in ys:
+            ntg.addGridPatternY(o, c, s)
+    _pa_odb = str(Path(cfg["final_odb"]).parent / "eco_pa.odb")
+    _fl_json = str(Path(cfg["final_odb"]).parent / "eco_fillers.json")
+    Path(_fl_json).write_text(
+        json.dumps({{
+            "saved_fillers": saved_fillers,
+            "width_changed": width_changed,
+            "filler_masters": filler_masters,
+            "drt_bot": drt_bot,
+            "top_l": top_l,
+        }}),
+        encoding="utf-8",
+    )
+    design.evalTclString(f'write_db "{{_pa_odb}}"')
+    print("PHOENIX_PY_ECO_PA_DONE", flush=True)
+    raise SystemExit(0)
+
+no_pa_flag = "-no_pin_access " if (is_m_naming and all_have_aps and not width_changed) else ""
+design.evalTclString(
+    f'read_guides "{{cfg["eco_clean_guide"]}}"; '
+    f'detailed_route {{no_pa_flag}}-bottom_routing_layer {{drt_bot}} -top_routing_layer {{top_l}} '
+    f'-output_drc "{{cfg["drc_rpt"]}}" -droute_end_iter 24 -verbose 0'
+)
+
+if not width_changed:
+    for fname, fmn, (fx, fy), fori in saved_fillers:
+        fm = db.findMaster(fmn)
+        if fm is not None:
+            fi = odb.dbInst.create(block, fm, fname)
+            fi.setOrient(fori)
+            fi.setLocation(fx, fy)
+            fi.setPlacementStatus("PLACED")
+elif filler_masters:
+    design.evalTclString("filler_placement {{" + " ".join(filler_masters) + "}}")
+
+if cfg["rcx_rules"]:
+    design.evalTclString(
+        f'extract_parasitics -ext_model_file "{{cfg["rcx_rules"]}}" -max_res 0 -coupling_threshold 0.1; '
+        f'write_spef "{{cfg["eco_spef"]}}"'
+    )
+
+_dump_locs(cfg["post_locs_p"])
+design.evalTclString(f'write_db "{{cfg["final_odb"]}}"; write_verilog "{{cfg["post_pnl"]}}"')
+print("PHOENIX_PY_ECO_DONE", flush=True)
+""",
+            encoding="utf-8",
         )
-        return _rollback(f_stage, (proc.stderr or proc.stdout)[-800:].strip())
+        eco_drt_py = out_p / "apply_eco_drt.py"
+        eco_drt_py.write_text(
+            f"""import json
+from pathlib import Path
+import odb
+from openroad import Design, Tech
+
+cfg = json.loads(Path({str(eco_cfg_p)!r}).read_text(encoding="utf-8"))
+pa_dir = Path(cfg["final_odb"]).parent
+st = json.loads((pa_dir / "eco_fillers.json").read_text(encoding="utf-8"))
+tech = Tech()
+for lp in cfg["libs_tt"]:
+    tech.readLiberty(lp)
+design = Design(tech)
+design.readDb(str(pa_dir / "eco_pa.odb"))
+design.evalTclString('set_thread_count 4; read_sdc "' + cfg["sdc_p"] + '"')
+db = design.getTech().getDB()
+block = design.getBlock()
+
+def _is_filler(inst):
+    ms = inst.getMaster()
+    mn = ms.getName()
+    return ms.isFiller() or inst.getName().startswith("FILLER_") or mn.upper().startswith("FILL")
+
+def _dump_locs(path_s):
+    lines = []
+    for inst in block.getInsts():
+        if inst.isPlaced() and not _is_filler(inst):
+            lx, ly = inst.getLocation()
+            lines.append(f"{{inst.getName()}}|{{inst.getOrient()}}|{{lx}}|{{ly}}|{{inst.getMaster().getName()}}")
+    Path(path_s).write_text("\\n".join(lines) + ("\\n" if lines else ""), encoding="utf-8")
+
+no_pa_flag = "-no_pin_access " if not st["width_changed"] else ""
+design.evalTclString(
+    f'read_guides "{{cfg["eco_clean_guide"]}}"; '
+    f'detailed_route {{no_pa_flag}}-bottom_routing_layer {{st["drt_bot"]}} -top_routing_layer {{st["top_l"]}} '
+    f'-output_drc "{{cfg["drc_rpt"]}}" -droute_end_iter 24 -verbose 0'
+)
+
+if not st["width_changed"]:
+    for fname, fmn, (fx, fy), fori in st["saved_fillers"]:
+        fm = db.findMaster(fmn)
+        if fm is not None:
+            fi = odb.dbInst.create(block, fm, fname)
+            fi.setOrient(fori)
+            fi.setLocation(fx, fy)
+            fi.setPlacementStatus("PLACED")
+elif st["filler_masters"]:
+    design.evalTclString("filler_placement {{" + " ".join(st["filler_masters"]) + "}}")
+
+if cfg["rcx_rules"]:
+    design.evalTclString(
+        f'extract_parasitics -ext_model_file "{{cfg["rcx_rules"]}}" -max_res 0 -coupling_threshold 0.1; '
+        f'write_spef "{{cfg["eco_spef"]}}"'
+    )
+
+_dump_locs(cfg["post_locs_p"])
+design.evalTclString(f'write_db "{{cfg["final_odb"]}}"; write_verilog "{{cfg["post_pnl"]}}"')
+print("PHOENIX_PY_ECO_DONE", flush=True)
+""",
+            encoding="utf-8",
+        )
+        try:
+            proc = subprocess.run(
+                [resolved_or, "-no_init", "-python", "-exit", str(eco_py)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=240,
+            )
+        except subprocess.TimeoutExpired:
+            return _rollback("OPENROAD_TIMEOUT", "OpenROAD Python physical ECO timed out after 240s")
+        combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        has_or_err = any("[ERROR " in ln for ln in combined_out.splitlines())
+        if proc.returncode == 0 and not has_or_err and "PHOENIX_PY_ECO_PA_DONE" in combined_out:
+            try:
+                proc = subprocess.run(
+                    [resolved_or, "-no_init", "-python", "-exit", str(eco_drt_py)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=240,
+                )
+            except subprocess.TimeoutExpired:
+                return _rollback("OPENROAD_TIMEOUT", "OpenROAD Python physical ECO DRT timed out after 240s")
+            combined_out = combined_out + "\n" + (proc.stdout or "") + "\n" + (proc.stderr or "")
+            has_or_err = any("[ERROR " in ln for ln in combined_out.splitlines())
+        if proc.returncode != 0 or has_or_err or not final_odb.is_file() or not post_pnl.is_file() or not drc_rpt.is_file():
+            f_stage = (
+                "MID_EDIT" if inject_fault == "mid_edit"
+                else "LEGALIZE" if inject_fault == "legalize"
+                else "TIMING" if inject_fault == "timing"
+                else "ROUTE" if inject_fault == "route"
+                else "OPENROAD_ECO"
+            )
+            return _rollback(f_stage, combined_out[-1200:].strip())
+    else:
+        try:
+            proc = subprocess.run(
+                [resolved_or, "-no_init", "-exit", str(eco_tcl)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=240,
+            )
+        except subprocess.TimeoutExpired:
+            return _rollback("OPENROAD_TIMEOUT", "OpenROAD physical ECO timed out after 240s")
+
+        if proc.returncode != 0 or not final_odb.is_file() or not post_pnl.is_file():
+            f_stage = (
+                "MID_EDIT" if inject_fault == "mid_edit"
+                else "LEGALIZE" if inject_fault == "legalize"
+                else "TIMING" if inject_fault == "timing"
+                else "ROUTE" if inject_fault == "route"
+                else "OPENROAD_ECO"
+            )
+            return _rollback(f_stage, (proc.stderr or proc.stdout)[-800:].strip())
 
     # Count TrDRC violations
     tr_drc = 0
@@ -1146,19 +1557,22 @@ write_spef "{eco_spef}"
                 displaced_insts += 1
 
     # 3. 3-corner OpenSTA verification on post-ECO netlist + SPEF (ECO-08)
+    extra_min_paths = [StdPath(p).resolve() for p in (extra_liberties_min or []) if StdPath(p).is_file()]
+    extra_max_paths = [StdPath(p).resolve() for p in (extra_liberties_max or []) if StdPath(p).is_file()]
     sta_corners: dict[str, dict[str, Any]] = {}
-    corner_libs: list[tuple[str, StdPath]] = [("nom_tt", lib_tt_p)]
+    corner_libs: list[tuple[str, list[StdPath]]] = [("nom_tt", [lib_tt_p, *extra_tt_paths])]
     if liberty_min and StdPath(liberty_min).is_file():
-        corner_libs.append(("min_ff", StdPath(liberty_min).resolve()))
+        corner_libs.append(("min_ff", [StdPath(liberty_min).resolve(), *extra_min_paths]))
     if liberty_max and StdPath(liberty_max).is_file():
-        corner_libs.append(("max_ss", StdPath(liberty_max).resolve()))
+        corner_libs.append(("max_ss", [StdPath(liberty_max).resolve(), *extra_max_paths]))
 
     if StdPath(resolved_sta).is_file():
-        for cname, clib in corner_libs:
+        for cname, clibs in corner_libs:
             stcl = out_p / f"sta_{cname}.tcl"
             spef_ln = f'read_spef "{eco_spef}"' if eco_spef.is_file() else ""
+            rd_libs_txt = "\n".join(f'read_liberty "{cl}"' for cl in clibs)
             stcl.write_text(
-                f"""read_liberty "{clib}"
+                f"""{rd_libs_txt}
 read_verilog "{post_pnl}"
 link_design {top_module}
 read_sdc "{sdc_p}"
@@ -1210,14 +1624,114 @@ exit
     formal_status = "SKIPPED_NO_RTL"
     if b_rtl_files:
         sim_v = out_p / "eco_sim_cells.v"
+        all_lib_txt = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in [lib_tt_p, *extra_tt_paths])
         sim_v.write_text(
-            _eco_generate_sim_models(lib_tt_p.read_text(encoding="utf-8", errors="replace"), post_pnl.read_text(encoding="utf-8", errors="replace")),
+            _eco_generate_sim_models(all_lib_txt, post_pnl.read_text(encoding="utf-8", errors="replace")),
             encoding="utf-8",
         )
-        rtl_cmds = " ".join(f'read_verilog -sv "{StdPath(rf).resolve()}"' for rf in b_rtl_files)
+        has_sv = any(StdPath(rf).suffix.lower() == ".sv" for rf in b_rtl_files)
+        rtl_files_joined = " ".join(str(StdPath(rf).resolve()) for rf in b_rtl_files)
         ys_eq = out_p / "eco_equiv.ys"
-        ys_eq.write_text(
-            f"""{rtl_cmds}
+        if upf_const_pins:
+            # Parse RTL and gate-level top-module ports so gate-only UPF ports (e.g. pd_accel_sleep_ack) tie off cleanly.
+            def _parse_ansi_ports(src_txt: str, mod_name: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+                ins: list[tuple[str, str]] = []
+                outs: list[tuple[str, str]] = []
+                mh = re.search(rf"\bmodule\s+{re.escape(mod_name)}\s*\((.*?)\)\s*;", src_txt, re.S)
+                if not mh:
+                    return ins, outs
+                hdr = re.sub(r"//.*", "", mh.group(1))
+                for dm in re.finditer(r"\b(input|output)\b(?:\s+(?:wire|reg|logic))?\s*(\[\s*\d+\s*:\s*\d+\s*\])?\s*([A-Za-z_][A-Za-z0-9_]*)", hdr):
+                    dr, rng, pn = dm.group(1), (dm.group(2) or "").strip(), dm.group(3)
+                    (ins if dr == "input" else outs).append((f"{rng} {pn}".strip(), pn))
+                return ins, outs
+
+            def _parse_non_ansi_ports(src_txt: str, mod_name: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+                ins: list[tuple[str, str]] = []
+                outs: list[tuple[str, str]] = []
+                mh = re.search(rf"\bmodule\s+{re.escape(mod_name)}\s*\((.*?)\)\s*;(.*?)\bendmodule\b", src_txt, re.S)
+                if not mh:
+                    return ins, outs
+                for dm in re.finditer(r"\b(input|output)\b(?:\s+(?:wire|reg|logic))?\s*(\[\s*\d+\s*:\s*\d+\s*\])?\s*([^;]+);", mh.group(2)):
+                    dr, rng, nms = dm.group(1), (dm.group(2) or "").strip(), dm.group(3)
+                    for nm in nms.split(","):
+                        pn = nm.strip().lstrip("\\")
+                        if pn:
+                            (ins if dr == "input" else outs).append((f"{rng} {pn}".strip(), pn))
+                return ins, outs
+
+            rtl_joined_txt = "\n".join(StdPath(rf).read_text(encoding="utf-8", errors="replace") for rf in b_rtl_files)
+            r_in, r_out = _parse_ansi_ports(rtl_joined_txt, top_module)
+            if not r_in and not r_out:
+                r_in, r_out = _parse_non_ansi_ports(rtl_joined_txt, top_module)
+            pnl_txt = post_pnl.read_text(encoding="utf-8", errors="replace")
+            g_in, g_out = _parse_non_ansi_ports(pnl_txt, top_module)
+            if not g_in and not g_out:
+                g_in, g_out = _parse_ansi_ports(pnl_txt, top_module)
+
+            r_in_names = {p for _, p in r_in}
+            r_out_names = {p for _, p in r_out}
+            g_in_names = {p for _, p in g_in}
+            g_out_names = {p for _, p in g_out}
+
+            w_in = [(d, p) for d, p in r_in if p in g_in_names and p not in upf_const_pins]
+            w_out = [(d, p) for d, p in r_out if p in g_out_names and p not in upf_const_pins]
+            all_w_ports = [p for _, p in w_in] + [p for _, p in w_out]
+
+            def _emit_wrapper(in_names: set[str], out_names: set[str]) -> str:
+                conns: list[str] = []
+                extras: list[str] = []
+                for _, p in w_in + w_out:
+                    conns.append(f".{p}({p})")
+                for pk, pv in sorted(upf_const_pins.items()):
+                    if pk in in_names:
+                        conns.append(f".{pk}(1'b{int(pv)})")
+                for pk in sorted(out_names - {p for _, p in w_out}):
+                    extras.append(f"  wire _unconn_{pk};")
+                    conns.append(f".{pk}(_unconn_{pk})")
+                for pk in sorted((in_names - {p for _, p in w_in}) - set(upf_const_pins)):
+                    conns.append(f".{pk}(1'b0)")
+                lines = [f"module _phx_upf_eq_wrap({', '.join(all_w_ports)});"]
+                lines.extend(f"  input {decl};" for decl, _ in w_in)
+                lines.extend(f"  output {decl};" for decl, _ in w_out)
+                lines.extend(extras)
+                lines.append(f"  {top_module} u_dut({', '.join(conns)});")
+                lines.append("endmodule\n")
+                return "\n".join(lines)
+
+            wrap_rtl_v = out_p / "eco_upf_wrap_rtl.v"
+            wrap_gate_v = out_p / "eco_upf_wrap_gate.v"
+            wrap_rtl_v.write_text(_emit_wrapper(r_in_names, r_out_names), encoding="utf-8")
+            wrap_gate_v.write_text(_emit_wrapper(g_in_names, g_out_names), encoding="utf-8")
+            rtl_read_cmd = (
+                f"read_slang --top _phx_upf_eq_wrap {rtl_files_joined} {wrap_rtl_v}"
+                if has_sv
+                else f"read_verilog -sv {rtl_files_joined} {wrap_rtl_v}"
+            )
+            sat_cmd = (
+                "sat -seq 6 -set-at 1 in_rst_n 0 -prove-skip 2 -prove trigger 0 -verify miter"
+                if any(p == "rst_n" for _, p in w_in)
+                else "sat -seq 6 -set-init-zero -prove trigger 0 -verify miter"
+            )
+            ys_eq.write_text(
+                f"""{rtl_read_cmd}
+hierarchy -check -top _phx_upf_eq_wrap; proc; flatten; opt; async2sync; opt_clean -purge
+design -stash gold_d
+read_verilog {sim_v} {post_pnl} {wrap_gate_v}
+hierarchy -check -top _phx_upf_eq_wrap; proc; flatten; opt; async2sync; opt_clean -purge
+rename _phx_upf_eq_wrap gate
+design -copy-from gold_d -as gold _phx_upf_eq_wrap
+miter -equiv -flatten -make_assert -make_outputs gold gate miter
+hierarchy -top miter
+opt_clean -purge
+{sat_cmd}
+""",
+                encoding="utf-8",
+            )
+        else:
+            rtl_cmds = " ".join(f'read_verilog -sv "{StdPath(rf).resolve()}"' for rf in b_rtl_files)
+            ys_eq.write_text(
+                f"""{rtl_cmds}
 hierarchy -check -top {top_module}; proc; flatten; opt_clean -purge; async2sync
 design -stash gold_d
 read_verilog "{sim_v}" "{post_pnl}"
@@ -1230,8 +1744,8 @@ equiv_simple -undef
 equiv_induct -undef
 equiv_status -assert
 """,
-            encoding="utf-8",
-        )
+                encoding="utf-8",
+            )
         ep = subprocess.run([resolved_yosys, "-Q", "-s", str(ys_eq)], capture_output=True, text=True, check=False, timeout=120)
         if ep.returncode != 0:
             return _rollback("FORMAL_EQUIV_FAIL", (ep.stderr or ep.stdout)[-800:].strip())
@@ -1261,9 +1775,11 @@ equiv_status -assert
         "displaced_instances": displaced_insts,
         "master_swapped_instances": master_swapped,
         "tr_drc_violations": tr_drc,
+        "tritonroute_drc_violations": tr_drc,
         "klayout_drc_violations": klayout_drc_violations,
         "sta_corners": sta_corners,
         "formal_proof": formal_status,
+        "lec_status": formal_status,
         "eco_wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
 

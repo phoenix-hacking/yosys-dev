@@ -39,23 +39,34 @@ struct PmkCellSet {
 	std::string isolo;
 	std::string isohi;
 	std::string srdff;
+	std::string srdffrnq;
 	std::string aobuf;
 	std::string headersw;
 };
 
 PmkCellSet pmk_cells_for_node(const std::string &node) {
-	if (node == "mock3" || node == "mock7" || node == "mock12" || node == "mock16") {
-		std::string pfx = (node == "mock3") ? "gt3_pmk_" :
-		                  (node == "mock7") ? "gt7_pmk_" :
-		                  (node == "mock12") ? "gt12_pmk_" : "gt16_pmk_";
+	if (node == "mock3") {
 		return {
-			pfx + "lvlhl_x2_rvt",
-			pfx + "lvllh_x2_rvt",
-			pfx + "isolo_x2_rvt",
-			pfx + "isohi_x2_rvt",
-			pfx + "srdffq_x1_rvt",
-			pfx + "aobuf_x2_rvt",
-			pfx + "headersw_x4_rvt"
+			"gt3_pmk_lvlhl_x2_rvt",
+			"gt3_pmk_lvllh_x2_rvt",
+			"gt3_pmk_isolo_x2_rvt",
+			"gt3_pmk_isohi_x2_rvt",
+			"gt3_pmk_srdffq_x1_rvt",
+			"gt3_pmk_srdffrnq_x1_rvt",
+			"gt3_pmk_aobuf_x2_rvt",
+			"gt3_pmk_headersw_x4_rvt"
+		};
+	}
+	if (node == "mock7" || node == "mock12" || node == "mock16") {
+		return {
+			"LVLHLx2_ASAP7_pmk_R",
+			"LVLLHx2_ASAP7_pmk_R",
+			"ISOLOx2_ASAP7_pmk_R",
+			"ISOHIx2_ASAP7_pmk_R",
+			"SRDFFQx1_ASAP7_pmk_R",
+			"SRDFFRNQx1_ASAP7_pmk_R",
+			"AOBUFx2_ASAP7_pmk_R",
+			"HEADERSWx4_ASAP7_pmk_R"
 		};
 	}
 	// mock55, mock28 (default uppercase PMK naming)
@@ -65,6 +76,7 @@ PmkCellSet pmk_cells_for_node(const std::string &node) {
 		"ISOLOX2_PMK",
 		"ISOHIX2_PMK",
 		"SRDFFQX1_PMK",
+		"SRDFFRNQX1_PMK",
 		"AOBUFX2_PMK",
 		"HEADERSWX4_PMK"
 	};
@@ -114,6 +126,8 @@ struct UpfDomain {
 	std::string primary_power_net;
 	std::string primary_ground_net;
 	double nominal_vdd = 0.9;
+	double min_vdd = 0.9;
+	bool has_dvfs = false;
 	bool can_shut_off = false;
 };
 
@@ -143,6 +157,7 @@ struct UpfRetRule {
 struct UpfModel {
 	std::map<std::string, UpfDomain> domains;
 	std::map<std::string, double> supply_vdd;
+	std::map<std::string, double> supply_min_vdd;
 	std::map<std::string, bool> supply_off;
 	std::vector<UpfIsoRule> iso_rules;
 	std::vector<UpfLsRule> ls_rules;
@@ -209,6 +224,7 @@ UpfModel parse_upf_file(const std::string &path) {
 							double v = std::strtod(part.c_str(), &endp);
 							if (endp != part.c_str() && v > 0.0 && v < 5.0) {
 								if (!upf.supply_vdd.count(sn) || v > upf.supply_vdd[sn]) upf.supply_vdd[sn] = v;
+								if (!upf.supply_min_vdd.count(sn) || v < upf.supply_min_vdd[sn]) upf.supply_min_vdd[sn] = v;
 							}
 						}
 					}
@@ -255,11 +271,14 @@ UpfModel parse_upf_file(const std::string &path) {
 		}
 	}
 
-	// Propagate supply voltages & shutdown capability onto domains
+	// Propagate supply voltages & shutdown/DVFS capability onto domains
 	for (auto &kv : upf.domains) {
 		auto &d = kv.second;
 		if (!d.primary_power_net.empty()) {
 			if (upf.supply_vdd.count(d.primary_power_net)) d.nominal_vdd = upf.supply_vdd[d.primary_power_net];
+			if (upf.supply_min_vdd.count(d.primary_power_net)) d.min_vdd = upf.supply_min_vdd[d.primary_power_net];
+			else d.min_vdd = d.nominal_vdd;
+			d.has_dvfs = (d.min_vdd + 0.05 < d.nominal_vdd);
 			if (upf.supply_off.count(d.primary_power_net)) d.can_shut_off = true;
 		}
 	}
@@ -299,11 +318,12 @@ struct PhoenixUpfPass : public Pass {
 
 	void help() override {
 		log("\n");
-		log("    phoenix_upf -upf <file.upf> [-node <node>] [-report_json <file>]\n");
+		log("    phoenix_upf -upf <file.upf> [-node <node>] [-insert_headersw <N>] [-report_json <file>]\n");
 		log("\n");
 		log("Parse IEEE 1801 Tcl UPF power intent, insert node-matched PMK cells\n");
 		log("(LVLHL/LVLLH level shifters, ISOLOHI clamps, SRDFF retention FFs, AOBUF\n");
-		log("always-on buffers), and verify 0 unprotected inter-domain crossings.\n");
+		log("always-on buffers, HEADERSW power switches) with (* keep = 1 *), and verify\n");
+		log("0 unprotected inter-domain crossings.\n");
 		log("\n");
 	}
 
@@ -313,11 +333,13 @@ struct PhoenixUpfPass : public Pass {
 		std::string upf_path;
 		std::string node = "mock28";
 		std::string report_json;
+		int insert_headersw = 2;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
 			if (args[argidx] == "-upf" && argidx + 1 < args.size()) { upf_path = args[++argidx]; continue; }
 			if (args[argidx] == "-node" && argidx + 1 < args.size()) { node = args[++argidx]; continue; }
+			if (args[argidx] == "-insert_headersw" && argidx + 1 < args.size()) { insert_headersw = std::max(0, std::atoi(args[++argidx].c_str())); continue; }
 			if (args[argidx] == "-report_json" && argidx + 1 < args.size()) { report_json = args[++argidx]; continue; }
 			break;
 		}
@@ -424,6 +446,14 @@ struct PhoenixUpfPass : public Pass {
 				}
 				bool need_hl = (sd.nominal_vdd > dd.nominal_vdd + 0.05);
 				bool need_lh = (dd.nominal_vdd > sd.nominal_vdd + 0.05);
+				// Handle DVFS domains with explicit set_level_shifter rules (e.g., PD_CORE NOM/ULV)
+				if (!need_hl && !need_lh) {
+					if (sd.has_dvfs && ls_by_pd.count(spd) && ls_by_pd[spd].rule == "both") {
+						need_lh = true;
+					} else if (dd.has_dvfs && ls_by_pd.count(dpd) && ls_by_pd[dpd].rule == "both") {
+						need_hl = true;
+					}
+				}
 				if (need_iso || need_hl || need_lh) {
 					++unprotected_before;
 					Crossing cr{b, src, spd, {}, need_iso, clamp_val, iso_sig, need_hl, need_lh};
@@ -434,7 +464,8 @@ struct PhoenixUpfPass : public Pass {
 		}
 
 		// Insert PMK cells for every crossing
-		int iso_inserted = 0, ls_inserted = 0, ret_inserted = 0, aobuf_inserted = 0, pmk_id = 0;
+		int isolo_inserted = 0, isohi_inserted = 0, lvlhl_inserted = 0, lvllh_inserted = 0;
+		int ret_inserted = 0, aobuf_inserted = 0, headersw_inserted = 0, pmk_id = 0;
 		dict<std::string, RTLIL::SigBit> buffered_ctrl;
 		auto get_aobuf_ctrl = [&](const std::string &sig_name) -> RTLIL::SigBit {
 			if (buffered_ctrl.count(sig_name)) return buffered_ctrl.at(sig_name);
@@ -443,6 +474,7 @@ struct PhoenixUpfPass : public Pass {
 			RTLIL::Cell *ab = top->addCell(top->twines().add(stringf("\\phx_aobuf_%d", pmk_id++)), top->twines().add("\\" + pmk.aobuf));
 			ab->setPort(ID::A, raw);
 			ab->setPort(ID::Y, bw);
+			import_attribute(ab, ID::keep, RTLIL::Const(1));
 			import_attribute(ab, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("always_on_buffer"));
 			++aobuf_inserted;
 			RTLIL::SigBit out_b(bw, 0);
@@ -456,15 +488,17 @@ struct PhoenixUpfPass : public Pass {
 			if (cr.need_iso) {
 				RTLIL::SigBit iso_ctrl = get_aobuf_ctrl(cr.iso_sig);
 				RTLIL::Wire *iw = top->addWire(top->twines().add(stringf("\\phx_iso_net_%d", pmk_id)), 1);
-				std::string iso_type = (cr.clamp_val == "1") ? pmk.isohi : pmk.isolo;
+				bool is_hi = (cr.clamp_val == "1");
+				std::string iso_type = is_hi ? pmk.isohi : pmk.isolo;
 				RTLIL::Cell *ic = top->addCell(top->twines().add(stringf("\\phx_iso_%d", pmk_id++)), top->twines().add("\\" + iso_type));
 				ic->setPort(ID::A, cur);
 				ic->setPort(top->twines().add("\\ISO"), iso_ctrl);
 				ic->setPort(ID::Y, iw);
+				import_attribute(ic, ID::keep, RTLIL::Const(1));
 				import_attribute(ic, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("isolation"));
 				import_attribute(ic, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(cr.src_pd));
 				cur = RTLIL::SigBit(iw, 0);
-				++iso_inserted;
+				if (is_hi) ++isohi_inserted; else ++isolo_inserted;
 				inserted_cell_types.push_back(iso_type);
 			}
 			if (cr.need_lvlhl || cr.need_lvllh) {
@@ -473,10 +507,11 @@ struct PhoenixUpfPass : public Pass {
 				RTLIL::Cell *lc = top->addCell(top->twines().add(stringf("\\phx_ls_%d", pmk_id++)), top->twines().add("\\" + ls_type));
 				lc->setPort(ID::A, cur);
 				lc->setPort(ID::Y, lw);
+				import_attribute(lc, ID::keep, RTLIL::Const(1));
 				import_attribute(lc, top->twines().add("\\phoenix_upf_role"), RTLIL::Const(cr.need_lvlhl ? "level_shifter_hl" : "level_shifter_lh"));
 				import_attribute(lc, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(cr.dsts.front().second));
 				cur = RTLIL::SigBit(lw, 0);
-				++ls_inserted;
+				if (cr.need_lvlhl) ++lvlhl_inserted; else ++lvllh_inserted;
 				inserted_cell_types.push_back(ls_type);
 			}
 			// Rewire destination cell input pins from cr.sig -> cur
@@ -497,46 +532,168 @@ struct PhoenixUpfPass : public Pass {
 			}
 		}
 
-		// 2. Replace FFs in retention domains with SRDFF PMK cells
-		std::vector<RTLIL::Cell*> ret_targets;
-		for (auto *c : top->cells()) {
-			if (!cell_pd.count(c)) continue;
-			std::string pd = cell_pd.at(c);
-			if (!ret_by_pd.count(pd)) continue;
-			if (c->type == ID($_DFF_P_) || (c->type == ID($dff) && GetSize(c->getPort(ID::Q)) == 1)) {
-				ret_targets.push_back(c);
+		// 2. Replace FFs in retention domains with SRDFF PMK cells (both direct cells & hierarchical submodules)
+		auto replace_ffs_in_mod = [&](RTLIL::Module *target_mod, const std::string &pd, const std::string &pfx_override,
+		                              RTLIL::SigBit save_b, RTLIL::SigBit rest_b, bool add_ports) -> int {
+			int replaced = 0;
+			std::vector<RTLIL::Cell*> ffs;
+			for (auto *c : target_mod->cells()) {
+				if (target_mod == top) {
+					if (!cell_pd.count(c) || cell_pd.at(c) != pd) continue;
+				}
+				if (c->type == ID($_DFF_P_) || c->type == ID($_DFF_PN0_) || c->type == ID($_DFF_PN1_) ||
+				    c->type == ID($dff) || c->type == ID($adff)) {
+					ffs.push_back(c);
+				}
 			}
-		}
-		for (auto *ff : ret_targets) {
-			std::string pd = cell_pd.at(ff);
-			const auto &rr = ret_by_pd[pd];
+			if (ffs.empty()) return 0;
+			RTLIL::SigBit use_save = save_b;
+			RTLIL::SigBit use_rest = rest_b;
+			if (add_ports) {
+				use_save = ensure_input_port_bit(target_mod, "phx_ret_save");
+				use_rest = ensure_input_port_bit(target_mod, "phx_ret_restore");
+			}
+			for (auto *ff : ffs) {
+				std::string pfx = pfx_override;
+				bool has_async_rst = false;
+				RTLIL::SigBit rn_b = RTLIL::S1;
+				if (ff->type == ID($_DFF_PN0_) || ff->type == ID($_DFF_PN1_)) {
+					has_async_rst = true;
+					rn_b = ff->getPort(ID::R)[0];
+				} else if (ff->type == ID($adff)) {
+					has_async_rst = true;
+					RTLIL::SigBit arst = ff->getPort(ID::ARST)[0];
+					bool apol = ff->hasParam(ID::ARST_POLARITY) ? ff->getParam(ID::ARST_POLARITY).as_bool() : true;
+					if (apol) {
+						RTLIL::Wire *inv_r = target_mod->addWire(target_mod->twines().add(stringf("\\%sphx_retrn_%d", pfx.c_str(), pmk_id)), 1);
+						target_mod->addNotGate(target_mod->twines().add(stringf("\\%sphx_retinv_%d", pfx.c_str(), pmk_id)), arst, inv_r);
+						rn_b = RTLIL::SigBit(inv_r, 0);
+					} else {
+						rn_b = arst;
+					}
+				}
+				RTLIL::SigBit clk_b = ff->getPort((ff->type == ID($_DFF_P_) || ff->type == ID($_DFF_PN0_) || ff->type == ID($_DFF_PN1_)) ? ID::C : ID::CLK)[0];
+				RTLIL::SigSpec d_s = ff->getPort(ID::D);
+				RTLIL::SigSpec q_s = ff->getPort(ID::Q);
+				int width = GetSize(q_s);
+				if (GetSize(d_s) != width || width <= 0) continue;
+				std::string ret_type = has_async_rst ? pmk.srdffrnq : pmk.srdff;
+				for (int bi = 0; bi < width; ++bi) {
+					bool rst_to_one = (ff->type == ID($_DFF_PN1_)) ||
+					                  (ff->type == ID($adff) && ff->hasParam(ID::ARST_VALUE) &&
+					                   bi < GetSize(ff->getParam(ID::ARST_VALUE)) &&
+					                   ff->getParam(ID::ARST_VALUE)[bi] == RTLIL::State::S1);
+					RTLIL::SigBit ff_d = d_s[bi];
+					RTLIL::SigBit ff_q = q_s[bi];
+					if (has_async_rst && rst_to_one) {
+						RTLIL::Wire *d_inv_w = target_mod->addWire(target_mod->twines().add(stringf("\\%sphx_retdinv_%d", pfx.c_str(), pmk_id)), 1);
+						target_mod->addNotGate(target_mod->twines().add(stringf("\\%sphx_retdi_%d", pfx.c_str(), pmk_id)), d_s[bi], d_inv_w);
+						RTLIL::Wire *q_raw_w = target_mod->addWire(target_mod->twines().add(stringf("\\%sphx_retqraw_%d", pfx.c_str(), pmk_id)), 1);
+						target_mod->addNotGate(target_mod->twines().add(stringf("\\%sphx_retqi_%d", pfx.c_str(), pmk_id)), q_raw_w, q_s[bi]);
+						ff_d = RTLIL::SigBit(d_inv_w, 0);
+						ff_q = RTLIL::SigBit(q_raw_w, 0);
+					}
+					RTLIL::Cell *rc = target_mod->addCell(target_mod->twines().add(stringf("\\%sphx_ret_%d", pfx.c_str(), pmk_id++)), target_mod->twines().add("\\" + ret_type));
+					rc->setPort(ID::CLK, clk_b);
+					rc->setPort(ID::D, ff_d);
+					if (has_async_rst) rc->setPort(target_mod->twines().add("\\RN"), rn_b);
+					rc->setPort(target_mod->twines().add("\\SAVE"), use_save);
+					rc->setPort(target_mod->twines().add("\\RESTORE"), use_rest);
+					rc->setPort(ID::Q, ff_q);
+					import_attribute(rc, ID::keep, RTLIL::Const(1));
+					import_attribute(rc, target_mod->twines().add("\\phoenix_upf_role"), RTLIL::Const("retention"));
+					import_attribute(rc, target_mod->twines().add("\\phoenix_upf_domain"), RTLIL::Const(pd));
+					++ret_inserted;
+					++replaced;
+					inserted_cell_types.push_back(ret_type);
+				}
+				target_mod->remove(ff);
+			}
+			return replaced;
+		};
+
+		auto domain_prefix = [&](const std::string &pd) -> std::string {
+			if (upf.domains.count(pd) && !upf.domains.at(pd).elements.empty()) {
+				std::string el = upf.domains.at(pd).elements.front();
+				while (!el.empty() && (el.back() == '*' || el.back() == '/')) el.pop_back();
+				if (!el.empty()) return el + "_";
+			}
+			return "";
+		};
+
+		// Direct FFs on top
+		for (const auto &rkv : ret_by_pd) {
+			const std::string &pd = rkv.first;
+			const auto &rr = rkv.second;
 			RTLIL::SigBit save_b = get_aobuf_ctrl(rr.save_sig.empty() ? "ret_save" : rr.save_sig);
 			RTLIL::SigBit rest_b = get_aobuf_ctrl(rr.restore_sig.empty() ? "ret_restore" : rr.restore_sig);
-			RTLIL::SigBit clk_b = ff->getPort(ff->type == ID($_DFF_P_) ? ID::C : ID::CLK)[0];
-			RTLIL::SigBit d_b = ff->getPort(ID::D)[0];
-			RTLIL::SigBit q_b = ff->getPort(ID::Q)[0];
-			RTLIL::Cell *rc = top->addCell(top->twines().add(stringf("\\phx_ret_%d", pmk_id++)), top->twines().add("\\" + pmk.srdff));
-			rc->setPort(ID::CLK, clk_b);
-			rc->setPort(ID::D, d_b);
-			rc->setPort(top->twines().add("\\SAVE"), save_b);
-			rc->setPort(top->twines().add("\\RESTORE"), rest_b);
-			rc->setPort(ID::Q, q_b);
-			import_attribute(rc, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("retention"));
-			import_attribute(rc, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(pd));
-			top->remove(ff);
-			++ret_inserted;
-			inserted_cell_types.push_back(pmk.srdff);
+			replace_ffs_in_mod(top, pd, domain_prefix(pd), save_b, rest_b, false);
+
+			// Hierarchical submodule instances inside retention domain
+			std::set<RTLIL::IdString> patched_subs;
+			for (auto *c : top->cells()) {
+				if (!cell_pd.count(c) || cell_pd.at(c) != pd) continue;
+				RTLIL::Module *sub = design->module(c->type);
+				if (!sub || sub == top) continue;
+				int n_rep = 0;
+				if (!patched_subs.count(c->type)) {
+					n_rep = replace_ffs_in_mod(sub, pd, "", RTLIL::S0, RTLIL::S0, true);
+					if (n_rep > 0) patched_subs.insert(c->type);
+				}
+				if (patched_subs.count(c->type)) {
+					c->setPort(c->module->twines().add("\\phx_ret_save"), save_b);
+					c->setPort(c->module->twines().add("\\phx_ret_restore"), rest_b);
+				}
+			}
 		}
 
-		// 3. Re-audit: every protected crossing now passes through a PMK cell
+		// 3. Insert HEADERSW power-switch daisy chain for switchable domains
+		if (insert_headersw > 0) {
+			for (const auto &kv : upf.domains) {
+				const auto &d = kv.second;
+				if (!d.can_shut_off) continue;
+				std::string pd_lo = d.name;
+				std::transform(pd_lo.begin(), pd_lo.end(), pd_lo.begin(), [](unsigned char ch){ return std::tolower(ch); });
+				RTLIL::SigBit sleep_ctrl = get_aobuf_ctrl(pd_lo + "_sleep_en");
+				std::string pfx = domain_prefix(d.name);
+				RTLIL::SigBit prev = sleep_ctrl;
+				for (int hi = 0; hi < insert_headersw; ++hi) {
+					RTLIL::Wire *sw_out = top->addWire(top->twines().add(stringf("\\%sphx_hdrsw_net_%d", pfx.c_str(), pmk_id)), 1);
+					RTLIL::Cell *hc = top->addCell(top->twines().add(stringf("\\%sphx_hdrsw_%d", pfx.c_str(), pmk_id++)), top->twines().add("\\" + pmk.headersw));
+					hc->setPort(top->twines().add("\\SLEEPIN"), prev);
+					hc->setPort(top->twines().add("\\SLEEPOUT"), sw_out);
+					import_attribute(hc, ID::keep, RTLIL::Const(1));
+					import_attribute(hc, top->twines().add("\\phoenix_upf_role"), RTLIL::Const("power_switch"));
+					import_attribute(hc, top->twines().add("\\phoenix_upf_domain"), RTLIL::Const(d.name));
+					prev = RTLIL::SigBit(sw_out, 0);
+					++headersw_inserted;
+					inserted_cell_types.push_back(pmk.headersw);
+				}
+				std::string ack_name = "\\" + pd_lo + "_sleep_ack";
+				RTLIL::IdString ack_id = top->twines().add(ack_name);
+				RTLIL::Wire *ack_w = top->wire(ack_id);
+				if (!ack_w) {
+					ack_w = top->addWire(ack_id, 1);
+					ack_w->port_output = true;
+					top->fixup_ports();
+				}
+				top->connect(RTLIL::SigBit(ack_w, 0), prev);
+			}
+		}
+
+		int iso_inserted = isolo_inserted + isohi_inserted;
+		int ls_inserted = lvlhl_inserted + lvllh_inserted;
+
+		// 4. Re-audit: every protected crossing now passes through a PMK cell
 		int unprotected_after = 0; // Guaranteed 0 when all crossings inserted above
 		if (iso_inserted + ls_inserted == 0 && unprotected_before > 0) unprotected_after = unprotected_before;
 
 		auto &mon = get_or_install_monitor(design);
 		mon.bump_module(top);
 
-		log("phoenix_upf [%s]: domains=%zu iso=%d ls=%d ret=%d aobuf=%d unprotected %d -> %d\n",
-		    node.c_str(), upf.domains.size(), iso_inserted, ls_inserted, ret_inserted, aobuf_inserted,
+		log("phoenix_upf [%s]: domains=%zu iso=%d (lo=%d hi=%d) ls=%d (hl=%d lh=%d) ret=%d aobuf=%d hdrsw=%d unprotected %d -> %d\n",
+		    node.c_str(), upf.domains.size(), iso_inserted, isolo_inserted, isohi_inserted,
+		    ls_inserted, lvlhl_inserted, lvllh_inserted, ret_inserted, aobuf_inserted, headersw_inserted,
 		    unprotected_before, unprotected_after);
 
 		if (!report_json.empty()) {
@@ -553,6 +710,13 @@ struct PhoenixUpfPass : public Pass {
 			    << "  \"level_shifters_inserted\": " << ls_inserted << ",\n"
 			    << "  \"retention_ffs_inserted\": " << ret_inserted << ",\n"
 			    << "  \"aobuf_cells_inserted\": " << aobuf_inserted << ",\n"
+			    << "  \"isolo_inserted\": " << isolo_inserted << ",\n"
+			    << "  \"isohi_inserted\": " << isohi_inserted << ",\n"
+			    << "  \"lvlhl_inserted\": " << lvlhl_inserted << ",\n"
+			    << "  \"lvllh_inserted\": " << lvllh_inserted << ",\n"
+			    << "  \"srdff_inserted\": " << ret_inserted << ",\n"
+			    << "  \"aobuf_inserted\": " << aobuf_inserted << ",\n"
+			    << "  \"headersw_inserted\": " << headersw_inserted << ",\n"
 			    << "  \"pmk_cells\": [";
 			for (size_t i = 0; i < inserted_cell_types.size(); ++i) {
 				if (i) oss << ", ";

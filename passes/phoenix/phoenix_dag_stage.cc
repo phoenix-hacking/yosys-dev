@@ -1244,25 +1244,25 @@ struct PhoenixDagSynthPass : public Pass {
 						Pass::call_on_module(&unit_d, um, "memory_map; opt -full; techmap; opt -fast; opt_clean");
 					} else if (sk == DagStageKind::Mapped) {
 						std::ostringstream dff_cmd;
-						dff_cmd << "dfflibmap -liberty \"" << liberty_path << "\"";
+						dff_cmd << "dfflibmap -liberty " << liberty_path;
 						for (const auto &du : dont_use) dff_cmd << " -dont_use " << du;
 						Pass::call_on_module(&unit_d, um, dff_cmd.str());
 
 						if (mapper == "cut_map") {
 							std::ostringstream cm_cmd;
-							cm_cmd << "phoenix_cut_map -liberty \"" << liberty_path << "\" -target " << (delay_ps > 0.0 ? "delay" : "area");
+							cm_cmd << "phoenix_cut_map -liberty " << liberty_path << " -target " << (delay_ps > 0.0 ? "delay" : "area");
 							Pass::call_on_module(&unit_d, um, cm_cmd.str());
 						} else if (mapper == "abc_new") {
-							Pass::call(&unit_d, "read_liberty -lib -ignore_miss_dir \"" + liberty_path + "\"");
+							Pass::call(&unit_d, std::vector<std::string>{"read_liberty", "-lib", "-ignore_miss_dir", liberty_path});
 							ud_m_id = unit_d.twines().add(orig_m_str);
 							um = unit_d.module(ud_m_id);
 							std::ostringstream abcn;
-							abcn << "abc_new -liberty \"" << liberty_path << "\"";
+							abcn << "abc_new -liberty " << liberty_path;
 							for (const auto &du : dont_use) abcn << " -dont_use " << du;
 							Pass::call_on_module(&unit_d, um, abcn.str());
 						} else {
 							std::ostringstream abc_cmd;
-							abc_cmd << "abc -liberty \"" << liberty_path << "\"";
+							abc_cmd << "abc -liberty " << liberty_path;
 							if (delay_ps > 0.0) abc_cmd << " -D " << delay_ps;
 							for (const auto &du : dont_use) abc_cmd << " -dont_use " << du;
 							Pass::call_on_module(&unit_d, um, abc_cmd.str());

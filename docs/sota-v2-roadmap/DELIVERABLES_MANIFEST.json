@@ -1,0 +1,231 @@
+{
+  "schema": "phoenix.yosys.sota_v2_deliverables_manifest.v2",
+  "program_title": "Phoenix yosys-dev SOTA v2: 100M+-Gate Capacity, AVX-512/GPU Acceleration, Embedded HeteroTimer Timing Closure & Synopsys VCS-Class Simulation",
+  "total_waves": 8,
+  "total_milestones": 8,
+  "total_workstreams": 16,
+  "total_tasks": 96,
+  "waves": [
+    {
+      "wave_id": "Y1",
+      "milestone_id": "M9",
+      "title": "Ultra-Scale 100M+-Gate Kernel, CSR/SoA FlatGraphArena & Heterogeneous Build Dispatch",
+      "workstreams": ["ARN", "PAR"],
+      "task_ids": [
+        "ARN-01", "ARN-02", "ARN-03", "ARN-04", "ARN-05", "ARN-06",
+        "PAR-01", "PAR-02", "PAR-03", "PAR-04", "PAR-05", "PAR-06"
+      ],
+      "deliverable_files": [
+        "kernel/flat_arena.h",
+        "kernel/flat_arena.cc",
+        "kernel/packed_sig.h",
+        "kernel/work_stealing_pool.h",
+        "kernel/phoenix_accel.h",
+        "kernel/phoenix_accel.cc",
+        "CMakeLists.txt"
+      ],
+      "cli_commands": [
+        "phoenix_arena_sync",
+        "phoenix_accel_probe"
+      ],
+      "regression_tests": ["T32", "T33"],
+      "acceptance_gates": {
+        "max_bytes_per_arena_node": 16,
+        "arena_10m_nodes_max_mb": 200.0,
+        "multithread_sha256_determinism_threads": [1, 4, 16, 32],
+        "zero_drift_isa_tiers": ["scalar", "avx2", "avx512", "opencl"]
+      }
+    },
+    {
+      "wave_id": "Y2",
+      "milestone_id": "M10",
+      "title": "Bit-Parallel AVX-512 & GPU FRAIGing, ODC SAT-Sweeping & Level-Parallel DAG Rewriting",
+      "workstreams": ["FRG", "RWR"],
+      "task_ids": [
+        "FRG-01", "FRG-02", "FRG-03", "FRG-04", "FRG-05", "FRG-06",
+        "RWR-01", "RWR-02", "RWR-03", "RWR-04", "RWR-05", "RWR-06"
+      ],
+      "deliverable_files": [
+        "passes/phoenix/phoenix_simd_fraig.cc",
+        "passes/phoenix/phoenix_gpu_rewrite.cc",
+        "passes/phoenix/phoenix_mig_xag.cc"
+      ],
+      "cli_commands": [
+        "phoenix_simd_fraig",
+        "phoenix_gpu_rewrite"
+      ],
+      "regression_tests": ["T34", "T35"],
+      "acceptance_gates": {
+        "min_fraig_speedup_vs_scalar_x": 10.0,
+        "false_candidate_filter_rate_pct": 99.0,
+        "zero_external_abc_fork": true,
+        "formal_lec_status": "PASS_PROVED"
+      }
+    },
+    {
+      "wave_id": "Y3",
+      "milestone_id": "M11",
+      "title": "Vectorized K=6..10 Priority-Cut, AVX-512VBMI/GFNI NPN Matching & Dual-Output Supergate Mapper",
+      "workstreams": ["CUT", "NPN"],
+      "task_ids": [
+        "CUT-01", "CUT-02", "CUT-03", "CUT-04", "CUT-05", "CUT-06",
+        "NPN-01", "NPN-02", "NPN-03", "NPN-04", "NPN-05", "NPN-06"
+      ],
+      "deliverable_files": [
+        "passes/phoenix/phoenix_supergate_lib.h",
+        "passes/phoenix/phoenix_supergate_lib.cc",
+        "passes/phoenix/phoenix_cut_mapper.cc",
+        "passes/phoenix/phoenix_csa_share.cc"
+      ],
+      "cli_commands": [
+        "phoenix_supergate_gen",
+        "phoenix_cut_map"
+      ],
+      "regression_tests": ["T36", "T37"],
+      "acceptance_gates": {
+        "max_supported_cut_k": 9,
+        "min_mapper_throughput_gates_per_sec": 1000000,
+        "min_delay_improvement_vs_k4_pct": 8.0,
+        "dual_output_arithmetic_cells_matched": ["HA", "FA", "CSA"]
+      }
+    },
+    {
+      "wave_id": "Y4",
+      "milestone_id": "M12",
+      "title": "Embedded HeteroTimer: CPU-AVX512 & GPU Flattened-CSR 10-Corner Incremental STA",
+      "workstreams": ["STA", "RCX"],
+      "task_ids": [
+        "STA-01", "STA-02", "STA-03", "STA-04", "STA-05", "STA-06",
+        "RCX-01", "RCX-02", "RCX-03", "RCX-04", "RCX-05", "RCX-06"
+      ],
+      "deliverable_files": [
+        "passes/phoenix/phoenix_hetero_sta.h",
+        "passes/phoenix/phoenix_hetero_sta.cc",
+        "passes/phoenix/phoenix_tim_phy.cc"
+      ],
+      "cli_commands": [
+        "phoenix_hetero_sta"
+      ],
+      "regression_tests": ["T38", "T39"],
+      "acceptance_gates": {
+        "max_incremental_500gate_cone_update_ms": 0.2,
+        "max_1m_gate_10corner_sta_sec": 0.4,
+        "max_opensta_stage_delay_error_pct": 1.5,
+        "electrical_models": ["NLDM_2D", "CCS_CEFF_PI", "FLUTE_ARNOLDI_2POLE", "POCV_3SIGMA_CPPR"]
+      }
+    },
+    {
+      "wave_id": "Y5",
+      "milestone_id": "M13",
+      "title": "Physical-Aware Timing Closure: Delay-Aware E-Graphs, Lagrangian Sizing/Multi-Vt & Skew/Hold Retiming",
+      "workstreams": ["ESN", "LRS"],
+      "task_ids": [
+        "ESN-01", "ESN-02", "ESN-03", "ESN-04", "ESN-05", "ESN-06",
+        "LRS-01", "LRS-02", "LRS-03", "LRS-04", "LRS-05", "LRS-06"
+      ],
+      "deliverable_files": [
+        "passes/phoenix/phoenix_esyn_qor.cc",
+        "passes/phoenix/phoenix_lagrangian_sizer.cc",
+        "passes/phoenix/phoenix_egraph_opt.cc",
+        "passes/phoenix/phoenix_datapath_retime.cc",
+        "passes/phoenix/phoenix_ispatial_mbff.cc"
+      ],
+      "cli_commands": [
+        "phoenix_esyn_qor",
+        "phoenix_lagrangian_sizer",
+        "phoenix_skew_retime"
+      ],
+      "regression_tests": ["T40", "T41"],
+      "acceptance_gates": {
+        "min_critical_wns_improvement_pct": 12.0,
+        "min_leakage_power_reduction_pct": 20.0,
+        "hold_violations_introduced": 0,
+        "upf_domain_fence_violations": 0
+      }
+    },
+    {
+      "wave_id": "Y6",
+      "milestone_id": "M14",
+      "title": "Phoenix::VcsEngine Core: SV-2023 Lowering, 2/4-State Dual-Rail IR, Sub-Second JIT & ARMOR/ESSENT",
+      "workstreams": ["VIR", "JIT"],
+      "task_ids": [
+        "VIR-01", "VIR-02", "VIR-03", "VIR-04", "VIR-05", "VIR-06",
+        "JIT-01", "JIT-02", "JIT-03", "JIT-04", "JIT-05", "JIT-06"
+      ],
+      "deliverable_files": [
+        "backends/phoenix_sim/CMakeLists.txt",
+        "backends/phoenix_sim/vcs_ir.h",
+        "backends/phoenix_sim/vcs_ir.cc",
+        "backends/phoenix_sim/vcs_jit_compiler.h",
+        "backends/phoenix_sim/vcs_jit_compiler.cc",
+        "backends/phoenix_sim/vcs_armor_essent.cc"
+      ],
+      "cli_commands": [
+        "phoenix_vcs_compile",
+        "phoenix_vcs_sim"
+      ],
+      "regression_tests": ["T42", "T43"],
+      "acceptance_gates": {
+        "max_gear1_jit_compile_sec": 0.5,
+        "max_gear2_incremental_shard_rebuild_sec": 1.8,
+        "ieee1800_4state_xprop_modes": ["2state_fast", "4state_exact", "xprop_tmerge", "xprop_xmerge"],
+        "min_single_core_speedup_vs_cxxrtl_x": 4.0
+      }
+    },
+    {
+      "wave_id": "Y7",
+      "milestone_id": "M15",
+      "title": "Phoenix::VcsEngine Multicore & GPU Turbo: AVX-512 SLP, RepCut 0-Barrier Fibers & GEM GPU Boomerang",
+      "workstreams": ["SLP", "GEM"],
+      "task_ids": [
+        "SLP-01", "SLP-02", "SLP-03", "SLP-04", "SLP-05", "SLP-06",
+        "GEM-01", "GEM-02", "GEM-03", "GEM-04", "GEM-05", "GEM-06"
+      ],
+      "deliverable_files": [
+        "backends/phoenix_sim/vcs_slp_avx512.cc",
+        "backends/phoenix_sim/vcs_partitioner.cc",
+        "backends/phoenix_sim/vcs_gpu_gem.h",
+        "backends/phoenix_sim/vcs_gpu_gem.cc"
+      ],
+      "cli_commands": [
+        "phoenix_vcs_partition",
+        "phoenix_vcs_gpu_emul"
+      ],
+      "regression_tests": ["T44", "T45"],
+      "acceptance_gates": {
+        "max_repcut_logic_replication_overhead_pct": 15.0,
+        "mid_cycle_thread_barriers_typical": 0,
+        "min_multicore_speedup_vs_cxxrtl_x": 15.0,
+        "min_batch_fault_gate_evals_per_sec": 50000000000
+      }
+    },
+    {
+      "wave_id": "Y8",
+      "milestone_id": "M16",
+      "title": "Full VCS Verification Signoff Parity (SDF, SVA, Coverage, DPI-C/VPI, Parallel FST) & 10M-100M+ SoC Qualification",
+      "workstreams": ["VRF", "VRL"],
+      "task_ids": [
+        "VRF-01", "VRF-02", "VRF-03", "VRF-04", "VRF-05", "VRF-06",
+        "VRL-01", "VRL-02", "VRL-03", "VRL-04", "VRL-05", "VRL-06"
+      ],
+      "deliverable_files": [
+        "backends/phoenix_sim/vcs_sdf_timing.cc",
+        "backends/phoenix_sim/vcs_sva_cov.cc",
+        "backends/phoenix_sim/vcs_dpi_vpi.cc",
+        "backends/phoenix_sim/vcs_fst_stream.cc",
+        "tools/run_sota_v2_8wave_benchmarks.py"
+      ],
+      "cli_commands": [
+        "phoenix_vcs_sdf",
+        "phoenix_vcs_cov_report"
+      ],
+      "regression_tests": ["T46", "T47"],
+      "acceptance_gates": {
+        "sdf_ieee1497_checks": ["IOPATH", "INTERCONNECT", "SETUPHOLD", "RECOVERY_REMOVAL", "INERTIAL_GLITCH"],
+        "max_checkpoint_save_restore_ms": 10.0,
+        "max_full_wave_fst_dump_slowdown_pct": 5.0,
+        "min_qualified_soc_scale_gates": 10000000
+      }
+    }
+  ]
+}

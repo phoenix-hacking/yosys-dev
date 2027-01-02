@@ -1,0 +1,71 @@
+{
+  "schema": "phoenix.yosys.sota_v2_accel_lock.v2",
+  "created_utc": "2027-01-02T06:46:00Z",
+  "m0_m8_foundation_anchor": {
+    "yosys_dev_base_commit": "7ea3b5ed7f541062a6f6c62a458bb119cf04d103",
+    "yosys_dev_base_tree": "494e43637b3fc6338cd39cdaf3f7f45581424a61",
+    "stock_yosys_control_commit": "435977e97008578a4532da60e70f75b5e88d076d",
+    "toolchain_lock_v1_path": "docs/asic-roadmap/locks/toolchain_lock_v1.json",
+    "toolchain_lock_v1_sha256": "4871672c91e8bc4bbcda1a131d91271e2b7c39979f805f407aa9e49658182091",
+    "accepted_m0_m8_core_tasks": 240,
+    "accepted_r01_r08_research_tasks": 48,
+    "accepted_phoenix_regression_tests": 32
+  },
+  "compiler_and_build_contract": {
+    "cxx_standard": "c++20",
+    "cxx_compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cmake_version": "cmake version 3.28.3",
+    "warning_policy": "-Wall -Wextra -Werror=unused-variable -Werror=unused-parameter -Werror=unused-function",
+    "lto_policy": "ThinLTO / LTO opt-in (-DYOSYS_ENABLE_THINLTO=ON)",
+    "gui_frontend_files_allowed": 0
+  },
+  "heterogeneous_compute_tiers": {
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "verified_simd_isa_flags": [
+      "avx2",
+      "bmi2",
+      "fma",
+      "avx512f",
+      "avx512dq",
+      "avx512bw",
+      "avx512vl",
+      "avx512vbmi",
+      "avx512_vnni",
+      "avx512_bitalg",
+      "avx512_vpopcntdq",
+      "gfni",
+      "vpclmulqdq"
+    ],
+    "dispatch_precedence": [
+      "cuda",
+      "opencl_gpu",
+      "avx512_and_opencl_cpu",
+      "avx2_bmi2",
+      "scalar_cxx20_reference"
+    ],
+    "opencl_runtime": "OpenCL 3.0 ICD + Portable Computing Language (cpu-skylake-avx512) + dynamic dlopen fallback",
+    "cuda_runtime": "Optional dynamic CUDA Driver/Runtime offload (-DYOSYS_ENABLE_CUDA=AUTO)",
+    "determinism_contract": "Bit-exact netlist and cycle-accurate simulation equivalence required across Scalar, AVX2, AVX-512, OpenCL, and CUDA tiers"
+  },
+  "physical_and_verification_signoff_oracles": {
+    "librelane_version": "v3.1.1",
+    "openroad_version": "v2.0-17598-ga008522d8",
+    "opensta_version": "2.6.0",
+    "pdk_nodes": [
+      "mock55",
+      "mock28",
+      "mock16",
+      "mock12",
+      "mock7",
+      "mock3"
+    ],
+    "mcmm_corner_count": 10,
+    "readonly_production_ip_corpora": [
+      "ate",
+      "memory",
+      "pcie",
+      "dram",
+      "nvme"
+    ]
+  }
+}

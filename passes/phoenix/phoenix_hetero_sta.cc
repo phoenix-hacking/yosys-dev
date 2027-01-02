@@ -1383,6 +1383,158 @@ struct PhoenixHeteroStaPass : public Pass {
 	}
 } PhoenixHeteroStaPass;
 
+// Wave Y13 (ADJ-01..06): Numerically stabilized Moreau LSE forward sweep & O(|E|) reverse-mode softmax adjoint
+HeteroTimer::LseAdjointReport HeteroTimer::compute_lse_adjoint(float tau_ps, int corner) const {
+	LseAdjointReport rep;
+	rep.tau_ps = std::max(0.5f, tau_ps);
+	rep.corner = std::clamp(corner, 0, std::max(0, static_cast<int>(corners_.size()) - 1));
+	uint32_t np = num_pins();
+	uint32_t na = num_arcs();
+	uint32_t ni = num_insts();
+	rep.pin_lse_at_ps.assign(np, 0.0f);
+	rep.pin_kkt_lambda.assign(np, 0.0f);
+	rep.arc_grad_delay.assign(na, 0.0f);
+	rep.inst_grad_delay.assign(ni, 0.0f);
+	rep.pin_grad_cap_ff.assign(np, 0.0f);
+	if (np == 0 || corners_.empty()) return rep;
+
+	double tau = static_cast<double>(rep.tau_ps);
+	std::vector<double> at(np, 0.0);
+	std::vector<double> arc_d(na, 0.0);
+	size_t cbase_p = size_t(rep.corner) * np;
+	size_t cbase_a = size_t(rep.corner) * na;
+	for (uint32_t a = 0; a < na; ++a) arc_d[a] = static_cast<double>(last_arc_delay_late_[cbase_a + a]);
+
+	// Store softmax weights per incoming arc for exact O(|E|) reverse-mode pass!
+	std::vector<double> arc_sm(na, 0.0);
+
+	// 1. Stabilized forward Moreau LSE propagation
+	for (uint32_t lv = 0; lv <= max_level_; ++lv) {
+		for (uint32_t p : level_pins_[lv]) {
+			uint32_t beg = in_arc_begin_[p], end = in_arc_begin_[p + 1];
+			if (beg == end) {
+				at[p] = static_cast<double>(at_late_r_[cbase_p + p]);
+				continue;
+			}
+			double mx = -1e100;
+			for (uint32_t e = beg; e < end; ++e) {
+				uint32_t a = in_arc_idx_[e];
+				mx = std::max(mx, at[arc_from_[a]] + arc_d[a]);
+			}
+			double sum_exp = 0.0;
+			for (uint32_t e = beg; e < end; ++e) {
+				uint32_t a = in_arc_idx_[e];
+				double ex = std::exp((at[arc_from_[a]] + arc_d[a] - mx) / tau);
+				arc_sm[a] = ex;
+				sum_exp += ex;
+			}
+			if (sum_exp > 0.0) {
+				at[p] = mx + tau * std::log(sum_exp);
+				for (uint32_t e = beg; e < end; ++e)
+					arc_sm[in_arc_idx_[e]] /= sum_exp;
+			} else {
+				at[p] = mx;
+			}
+		}
+	}
+
+	// 2. Smooth softplus TNS objective: L = sum_{po} tau * log(1 + exp((at_p - rat_p)/tau))
+	double loss = 0.0;
+	double max_at = 0.0;
+	std::vector<double> adj(np, 0.0);
+	for (uint32_t p = 0; p < np; ++p) {
+		max_at = std::max(max_at, at[p]);
+		if (out_arc_begin_[p] == out_arc_begin_[p + 1]) {
+			double rat = static_cast<double>(rat_late_r_[cbase_p + p]);
+			double z = (at[p] - rat) / tau;
+			double sp = (z > 40.0) ? z : (z < -40.0 ? 0.0 : std::log1p(std::exp(z)));
+			double sig = (z > 40.0) ? 1.0 : (z < -40.0 ? 0.0 : 1.0 / (1.0 + std::exp(-z)));
+			loss += tau * sp;
+			adj[p] += sig;
+		}
+	}
+	rep.loss_tns_ps = loss;
+	rep.max_lse_at_ps = max_at;
+
+	// 3. Reverse-mode O(|E|) softmax adjoint sweep
+	for (uint32_t lv = max_level_ + 1; lv-- > 0; ) {
+		for (uint32_t p : level_pins_[lv]) {
+			double gp = adj[p];
+			if (gp == 0.0) continue;
+			for (uint32_t e = in_arc_begin_[p]; e < in_arc_begin_[p + 1]; ++e) {
+				uint32_t a = in_arc_idx_[e];
+				double ga = gp * arc_sm[a];
+				rep.arc_grad_delay[a] = static_cast<float>(ga);
+				adj[arc_from_[a]] += ga;
+				if (!arc_is_net_[a] && arc_inst_[a] < ni)
+					rep.inst_grad_delay[arc_inst_[a]] += static_cast<float>(ga);
+				if (arc_is_net_[a])
+					rep.pin_grad_cap_ff[arc_from_[a]] += static_cast<float>(ga * 1.5);
+			}
+		}
+	}
+	for (uint32_t p = 0; p < np; ++p) {
+		rep.pin_lse_at_ps[p] = static_cast<float>(at[p]);
+		rep.pin_kkt_lambda[p] = static_cast<float>(adj[p]);
+	}
+	return rep;
+}
+
+double HeteroTimer::verify_adjoint_finite_diff(float tau_ps, int corner, float eps_ps) const {
+	LseAdjointReport base = compute_lse_adjoint(tau_ps, corner);
+	uint32_t np = num_pins();
+	uint32_t na = num_arcs();
+	if (np == 0 || na == 0) return 0.0;
+	double tau = static_cast<double>(base.tau_ps);
+	size_t cbase_p = size_t(base.corner) * np;
+	size_t cbase_a = size_t(base.corner) * na;
+	double eps = std::max(1e-4, static_cast<double>(eps_ps));
+
+	auto eval_loss = [&](uint32_t pert_arc, double delta) -> double {
+		std::vector<double> at(np, 0.0);
+		for (uint32_t lv = 0; lv <= max_level_; ++lv) {
+			for (uint32_t p : level_pins_[lv]) {
+				uint32_t beg = in_arc_begin_[p], end = in_arc_begin_[p + 1];
+				if (beg == end) { at[p] = static_cast<double>(at_late_r_[cbase_p + p]); continue; }
+				double mx = -1e100;
+				for (uint32_t e = beg; e < end; ++e) {
+					uint32_t a = in_arc_idx_[e];
+					double d = static_cast<double>(last_arc_delay_late_[cbase_a + a]) + (a == pert_arc ? delta : 0.0);
+					mx = std::max(mx, at[arc_from_[a]] + d);
+				}
+				double se = 0.0;
+				for (uint32_t e = beg; e < end; ++e) {
+					uint32_t a = in_arc_idx_[e];
+					double d = static_cast<double>(last_arc_delay_late_[cbase_a + a]) + (a == pert_arc ? delta : 0.0);
+					se += std::exp((at[arc_from_[a]] + d - mx) / tau);
+				}
+				at[p] = mx + tau * std::log(std::max(1e-300, se));
+			}
+		}
+		double loss = 0.0;
+		for (uint32_t p = 0; p < np; ++p) {
+			if (out_arc_begin_[p] == out_arc_begin_[p + 1]) {
+				double z = (at[p] - static_cast<double>(rat_late_r_[cbase_p + p])) / tau;
+				double sp = (z > 40.0) ? z : (z < -40.0 ? 0.0 : std::log1p(std::exp(z)));
+				loss += tau * sp;
+			}
+		}
+		return loss;
+	};
+
+	double max_rel = 0.0;
+	uint32_t checked = 0;
+	for (uint32_t a = 0; a < na && checked < 24; ++a) {
+		double ga = static_cast<double>(base.arc_grad_delay[a]);
+		if (std::fabs(ga) < 1e-4) continue;
+		double fd = (eval_loss(a, eps) - eval_loss(a, -eps)) / (2.0 * eps);
+		double rel = std::fabs(ga - fd) / std::max(1e-5, std::fabs(fd));
+		max_rel = std::max(max_rel, rel);
+		++checked;
+	}
+	return max_rel;
+}
+
 } // namespace Phoenix
 
 YOSYS_NAMESPACE_END

@@ -184,6 +184,22 @@ public:
 	// 1M-gate x 10-corner flattened-CSR SIMD/GPU throughput benchmark
 	double bench_1m_10corner(uint32_t n_nodes, int n_corners, double &out_wns_ps) const;
 
+	// Wave Y13 (ADJ-01..06): Moreau Log-Sum-Exp smooth tropical timing & O(|E|) adjoint gradients
+	struct LseAdjointReport {
+		float tau_ps = 10.0f;
+		int corner = 0;
+		double loss_tns_ps = 0.0;
+		double max_lse_at_ps = 0.0;
+		double max_finite_diff_rel_err = 0.0;
+		std::vector<float> pin_lse_at_ps;
+		std::vector<float> pin_kkt_lambda;
+		std::vector<float> arc_grad_delay;
+		std::vector<float> inst_grad_delay;
+		std::vector<float> pin_grad_cap_ff;
+	};
+	LseAdjointReport compute_lse_adjoint(float tau_ps = 10.0f, int corner = 0) const;
+	double verify_adjoint_finite_diff(float tau_ps = 10.0f, int corner = 0, float eps_ps = 1e-2f) const;
+
 private:
 	void recompute_net_loads();
 	void eval_pin_forward(uint32_t pin_id, int corner);

@@ -27,6 +27,16 @@ yosys_pass(phoenix_asic
 	phoenix_hetero_sta.cc
 	phoenix_esyn_qor.cc
 	phoenix_lagrangian_sizer.cc
+	phoenix_arena_opt.cc
+	phoenix_mch_acd_map.cc
+	phoenix_postmap_resyn.cc
+	phoenix_eboost_datapath.cc
+	phoenix_sca_groebner.cc
+	phoenix_diff_phy_opt.cc
+	phoenix_tropical_ccd.cc
+	phoenix_seq_sodc_icg.cc
+	phoenix_ot_mbff_cvar.cc
+	phoenix_proof_cert.cc
 	REQUIRES
 		libparse
 		libcache

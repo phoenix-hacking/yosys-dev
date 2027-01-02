@@ -1,0 +1,50 @@
+{
+  "schema": "phoenix.yosys.sota_v3_math_lock.v3",
+  "created_utc": "2027-01-02T08:28:00Z",
+  "sota_v2_foundation_anchor": {
+    "yosys_dev_sota_v2_commit": "364f4193927812f5ab66f043f0f177beceeb4915",
+    "stock_yosys_control_commit": "435977e97008578a4532da60e70f75b5e88d076d",
+    "accel_lock_v2_sha256": "789b8982c323e621401ab8739e2ee25cef46083b52a08ee4231a629b228b32f1",
+    "deliverables_manifest_v2_sha256": "ab6cce8c00d9321ee5e2ed70687fed4403eebce43610acd7ab67a2c42dac44ef",
+    "accepted_m0_m8_core_tasks": 240,
+    "accepted_r01_r08_research_tasks": 48,
+    "accepted_sota_v2_tasks": 96,
+    "accepted_regression_tests_t0_t47": 48
+  },
+  "compiler_and_build_contract": {
+    "cxx_standard": "c++20",
+    "cxx_compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cmake_version": "cmake version 3.28.3",
+    "warning_policy": "-Wall -Wextra -Werror=unused-variable -Werror=unused-parameter -Werror=unused-function",
+    "gui_frontend_files_allowed": 0,
+    "max_build_jobs": 4
+  },
+  "mathematical_and_formal_pillars": {
+    "tropical_max_plus_and_howard_policy": "Maximum Cycle Mean T_min(G) via Howard policy iteration cross-checked vs Karp/Bellman-Ford",
+    "moreau_lse_adjoint_and_pdhg_gp": "Log-Sum-Exp smooth tropical potential with O(E) reverse-mode adjoint + restarted Halpern PDHG geometric programming",
+    "craig_interpolation_spfd_transduction": "In-process proof-logging CDCL SAT, McMillan/Pudlak Craig interpolant synthesis, 512b CODC transduction, SPFD core-guided MaxSAT",
+    "eboost_ilp_gomil_and_sca_groebner": "Congruence-closed e-graph + warm-started 0-1 ILP extractor, GOMIL compressor trees + Catalan/Ling prefix, Z_(2^W)[X] Groebner SCA",
+    "ic3_sodc_sinkhorn_ot_and_cvar_ssta": "k-step inductive SODCs, Craig-ICG extraction, log-domain Sinkhorn Optimal Transport MBFF, affine CVaR SSTA + Miller SI",
+    "proof_carrying_compilation": "Independent linear-time LRAT RUP checker + PAC Groebner polynomial certificate checker + SHA-256-chained bundle"
+  },
+  "physical_and_verification_signoff_oracles": {
+    "librelane_version": "v3.1.1",
+    "openroad_version": "v2.0-17598-ga008522d8",
+    "opensta_version": "2.6.0",
+    "pdk_nodes": [
+      "mock55",
+      "mock28",
+      "mock16",
+      "mock12",
+      "mock7",
+      "mock3"
+    ],
+    "readonly_production_ip_corpora": [
+      "ate",
+      "memory",
+      "pcie",
+      "dram",
+      "nvme"
+    ]
+  }
+}

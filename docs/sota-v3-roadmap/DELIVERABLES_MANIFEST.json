@@ -1,0 +1,91 @@
+{
+  "schema": "phoenix.yosys.sota_v3_deliverables_manifest.v3",
+  "plan_version": "3.0",
+  "created_utc": "2027-01-02T08:28:00Z",
+  "total_waves": 8,
+  "total_milestones": 8,
+  "total_workstreams": 16,
+  "total_tasks": 96,
+  "waves": [
+    {
+      "wave_id": "Y9",
+      "milestone_id": "M17",
+      "title": "Zero-Copy FlatGraphArena Pass Substrate & L1-Blocked Sparse SIMD/GPU FRAIG",
+      "workstreams": ["KRN", "BLK"],
+      "task_ids": ["KRN-01", "KRN-02", "KRN-03", "KRN-04", "KRN-05", "KRN-06", "BLK-01", "BLK-02", "BLK-03", "BLK-04", "BLK-05", "BLK-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_arena_opt.cc", "passes/phoenix/phoenix_simd_fraig.cc"],
+      "cli_commands": ["phoenix_arena_opt", "phoenix_simd_fraig"],
+      "regression_tests": ["T48", "T49"]
+    },
+    {
+      "wave_id": "Y10",
+      "milestone_id": "M18",
+      "title": "True K=6..10 Choice-DAG Supergate Mapper & Ashenhurst-Curtis Delay Decomposition",
+      "workstreams": ["MCH", "ACD"],
+      "task_ids": ["MCH-01", "MCH-02", "MCH-03", "MCH-04", "MCH-05", "MCH-06", "ACD-01", "ACD-02", "ACD-03", "ACD-04", "ACD-05", "ACD-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_mch_acd_map.cc", "passes/phoenix/phoenix_cut_mapper.cc"],
+      "cli_commands": ["phoenix_mch_map", "phoenix_cut_map"],
+      "regression_tests": ["T50", "T51"]
+    },
+    {
+      "wave_id": "Y11",
+      "milestone_id": "M19",
+      "title": "Post-Mapping Formal Resynthesis: Craig Interpolation, CODC Transduction & SPFD MaxSAT",
+      "workstreams": ["ITP", "SPF"],
+      "task_ids": ["ITP-01", "ITP-02", "ITP-03", "ITP-04", "ITP-05", "ITP-06", "SPF-01", "SPF-02", "SPF-03", "SPF-04", "SPF-05", "SPF-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_postmap_resyn.cc"],
+      "cli_commands": ["phoenix_postmap_resyn"],
+      "regression_tests": ["T52", "T53"]
+    },
+    {
+      "wave_id": "Y12",
+      "milestone_id": "M20",
+      "title": "e-boost Exact ILP E-Graphs, GOMIL/Catalan/Ling Datapaths & Z_(2^W) Groebner SCA",
+      "workstreams": ["EBS", "SCA"],
+      "task_ids": ["EBS-01", "EBS-02", "EBS-03", "EBS-04", "EBS-05", "EBS-06", "SCA-01", "SCA-02", "SCA-03", "SCA-04", "SCA-05", "SCA-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_eboost_datapath.cc", "passes/phoenix/phoenix_sca_groebner.cc"],
+      "cli_commands": ["phoenix_eboost_datapath", "phoenix_sca_groebner"],
+      "regression_tests": ["T54", "T55"]
+    },
+    {
+      "wave_id": "Y13",
+      "milestone_id": "M21",
+      "title": "Tropical LSE Adjoint Sensitivity & GP / Restarted Halpern PDHG Physical Optimization",
+      "workstreams": ["ADJ", "PDH"],
+      "task_ids": ["ADJ-01", "ADJ-02", "ADJ-03", "ADJ-04", "ADJ-05", "ADJ-06", "PDH-01", "PDH-02", "PDH-03", "PDH-04", "PDH-05", "PDH-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_hetero_sta.h", "passes/phoenix/phoenix_hetero_sta.cc", "passes/phoenix/phoenix_diff_phy_opt.cc"],
+      "cli_commands": ["phoenix_diff_phy_opt"],
+      "regression_tests": ["T56", "T57"]
+    },
+    {
+      "wave_id": "Y14",
+      "milestone_id": "M22",
+      "title": "Howard Tropical Cycle-Mean, Min-Cost-Flow Retiming & DiffCCD",
+      "workstreams": ["HWD", "CCD"],
+      "task_ids": ["HWD-01", "HWD-02", "HWD-03", "HWD-04", "HWD-05", "HWD-06", "CCD-01", "CCD-02", "CCD-03", "CCD-04", "CCD-05", "CCD-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_tropical_ccd.cc"],
+      "cli_commands": ["phoenix_tropical_ccd"],
+      "regression_tests": ["T58", "T59"]
+    },
+    {
+      "wave_id": "Y15",
+      "milestone_id": "M23",
+      "title": "IC3 Inductive SODCs, Craig-ICG Power Gating, Sinkhorn OT MBFF & Affine CVaR SSTA",
+      "workstreams": ["SDC", "OTP"],
+      "task_ids": ["SDC-01", "SDC-02", "SDC-03", "SDC-04", "SDC-05", "SDC-06", "OTP-01", "OTP-02", "OTP-03", "OTP-04", "OTP-05", "OTP-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_seq_sodc_icg.cc", "passes/phoenix/phoenix_ot_mbff_cvar.cc"],
+      "cli_commands": ["phoenix_seq_sodc_icg", "phoenix_ot_mbff_cvar"],
+      "regression_tests": ["T60", "T61"]
+    },
+    {
+      "wave_id": "Y16",
+      "milestone_id": "M24",
+      "title": "Proof-Carrying Compilation (LRAT + PAC) & LibreLane mock55..mock3 Signoff",
+      "workstreams": ["PCF", "SGN"],
+      "task_ids": ["PCF-01", "PCF-02", "PCF-03", "PCF-04", "PCF-05", "PCF-06", "SGN-01", "SGN-02", "SGN-03", "SGN-04", "SGN-05", "SGN-06"],
+      "deliverable_files": ["passes/phoenix/phoenix_proof_cert.cc", "integrations/openlane/phoenix_librelane_plugin.py", "tools/run_sota_v3_8wave_benchmarks.py"],
+      "cli_commands": ["phoenix_proof_cert"],
+      "regression_tests": ["T62", "T63"]
+    }
+  ]
+}

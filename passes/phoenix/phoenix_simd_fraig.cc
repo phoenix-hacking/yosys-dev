@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -204,6 +205,104 @@ static void sim_and_avx512_block4(const FraigAig &aig, uint64_t *blk_base) {
 	}
 }
 
+// Wave Y9 (BLK-01..05): L1D wave-tile blocked (TILE_NODES=512) AVX-512 simulator
+// with _mm512_mask_compressstoreu_epi32 sparse dirty-cone compaction.
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
+static void sim_and_avx512_block4_l1_blocked(const FraigAig &aig, uint64_t *blk_base,
+                                             uint8_t *dirty, uint32_t *dirty_buf,
+                                             bool sparse_dirty, bool first_round,
+                                             uint64_t &out_skipped) {
+	static constexpr uint32_t TILE_NODES = 512u;
+	uint32_t n = aig.size();
+	uint32_t np = aig.num_pis;
+	const __m512i z = _mm512_setzero_si512();
+	_mm512_storeu_si512(blk_base, z);
+	_mm512_storeu_si512(blk_base + 8, z);
+	_mm512_storeu_si512(blk_base + 16, z);
+	_mm512_storeu_si512(blk_base + 24, z);
+
+	for (uint32_t tlo = np + 1u; tlo < n; tlo += TILE_NODES) {
+		uint32_t thi = std::min(n, tlo + TILE_NODES);
+		if (!sparse_dirty || first_round) {
+			for (uint32_t i = tlo; i < thi; ++i) {
+				uint32_t l0 = aig.c0[i], l1 = aig.c1[i];
+				__m512i m0 = _mm512_set1_epi64(-static_cast<long long>(l0 & 1u));
+				__m512i m1 = _mm512_set1_epi64(-static_cast<long long>(l1 & 1u));
+				const uint64_t *p0 = blk_base + size_t(fid(l0)) * 32u;
+				const uint64_t *p1 = blk_base + size_t(fid(l1)) * 32u;
+				uint64_t *dst = blk_base + size_t(i) * 32u;
+				__m512i ax0 = _mm512_xor_si512(_mm512_loadu_si512(p0),      m0);
+				__m512i ax1 = _mm512_xor_si512(_mm512_loadu_si512(p0 + 8),  m0);
+				__m512i ax2 = _mm512_xor_si512(_mm512_loadu_si512(p0 + 16), m0);
+				__m512i ax3 = _mm512_xor_si512(_mm512_loadu_si512(p0 + 24), m0);
+				_mm512_storeu_si512(dst,      _mm512_ternarylogic_epi64(ax0, _mm512_loadu_si512(p1),      m1, 0x60));
+				_mm512_storeu_si512(dst + 8,  _mm512_ternarylogic_epi64(ax1, _mm512_loadu_si512(p1 + 8),  m1, 0x60));
+				_mm512_storeu_si512(dst + 16, _mm512_ternarylogic_epi64(ax2, _mm512_loadu_si512(p1 + 16), m1, 0x60));
+				_mm512_storeu_si512(dst + 24, _mm512_ternarylogic_epi64(ax3, _mm512_loadu_si512(p1 + 24), m1, 0x60));
+			}
+			continue;
+		}
+		// Sparse incremental wave-tile: build candidate dirty mask, compact with vcompressd, then update only changed cones
+		uint32_t tile_len = thi - tlo;
+		uint32_t n_dirty = 0;
+		uint32_t i = tlo;
+		for (; i + 16u <= thi; i += 16u) {
+			uint16_t mask = 0u;
+			for (uint32_t lane = 0; lane < 16u; ++lane) {
+				uint32_t nid = i + lane;
+				uint8_t d = (dirty[fid(aig.c0[nid])] | dirty[fid(aig.c1[nid])]) ? 1u : 0u;
+				dirty[nid] = d;
+				mask |= static_cast<uint16_t>(d << lane);
+			}
+			if (mask) {
+				__m512i ids = _mm512_add_epi32(_mm512_set1_epi32(static_cast<int>(i)),
+				                               _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+				_mm512_mask_compressstoreu_epi32(dirty_buf + n_dirty, static_cast<__mmask16>(mask), ids);
+				n_dirty += static_cast<uint32_t>(__builtin_popcount(mask));
+			}
+		}
+		for (; i < thi; ++i) {
+			uint8_t d = (dirty[fid(aig.c0[i])] | dirty[fid(aig.c1[i])]) ? 1u : 0u;
+			dirty[i] = d;
+			if (d) dirty_buf[n_dirty++] = i;
+		}
+		// Re-check intra-tile dependency order: nodes in [tlo, thi) may depend on earlier nodes in the same tile
+		// whose output changed value -> re-evaluate any node whose input actually changed via exact bitwise compare.
+		uint32_t eval_cnt = 0;
+		// Clear dirty flags within tile until value change is proven!
+		for (uint32_t idx = 0; idx < tile_len; ++idx) dirty[tlo + idx] = 0u;
+		uint32_t di = 0;
+		for (uint32_t nid = tlo; nid < thi; ++nid) {
+			bool from_prev_tile = (di < n_dirty && dirty_buf[di] == nid);
+			if (from_prev_tile) ++di;
+			uint32_t l0 = aig.c0[nid], l1 = aig.c1[nid];
+			if (!from_prev_tile && !dirty[fid(l0)] && !dirty[fid(l1)]) continue;
+			++eval_cnt;
+			__m512i m0 = _mm512_set1_epi64(-static_cast<long long>(l0 & 1u));
+			__m512i m1 = _mm512_set1_epi64(-static_cast<long long>(l1 & 1u));
+			const uint64_t *p0 = blk_base + size_t(fid(l0)) * 32u;
+			const uint64_t *p1 = blk_base + size_t(fid(l1)) * 32u;
+			uint64_t *dst = blk_base + size_t(nid) * 32u;
+			__m512i r0 = _mm512_ternarylogic_epi64(_mm512_xor_si512(_mm512_loadu_si512(p0),      m0), _mm512_loadu_si512(p1),      m1, 0x60);
+			__m512i r1 = _mm512_ternarylogic_epi64(_mm512_xor_si512(_mm512_loadu_si512(p0 + 8),  m0), _mm512_loadu_si512(p1 + 8),  m1, 0x60);
+			__m512i r2 = _mm512_ternarylogic_epi64(_mm512_xor_si512(_mm512_loadu_si512(p0 + 16), m0), _mm512_loadu_si512(p1 + 16), m1, 0x60);
+			__m512i r3 = _mm512_ternarylogic_epi64(_mm512_xor_si512(_mm512_loadu_si512(p0 + 24), m0), _mm512_loadu_si512(p1 + 24), m1, 0x60);
+			__mmask8 d0 = _mm512_cmpneq_epi64_mask(r0, _mm512_loadu_si512(dst));
+			__mmask8 d1 = _mm512_cmpneq_epi64_mask(r1, _mm512_loadu_si512(dst + 8));
+			__mmask8 d2 = _mm512_cmpneq_epi64_mask(r2, _mm512_loadu_si512(dst + 16));
+			__mmask8 d3 = _mm512_cmpneq_epi64_mask(r3, _mm512_loadu_si512(dst + 24));
+			if (d0 | d1 | d2 | d3) {
+				_mm512_storeu_si512(dst,      r0);
+				_mm512_storeu_si512(dst + 8,  r1);
+				_mm512_storeu_si512(dst + 16, r2);
+				_mm512_storeu_si512(dst + 24, r3);
+				dirty[nid] = 1u;
+			}
+		}
+		out_skipped += static_cast<uint64_t>(tile_len - eval_cnt);
+	}
+}
+
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
 static void odc_prop_avx512(const FraigAig &aig, const uint64_t *sim, uint64_t *obs,
                             size_t n_blocks, uint32_t max_depth) {
@@ -243,6 +342,92 @@ static void odc_prop_avx512(const FraigAig &aig, const uint64_t *sim, uint64_t *
 	}
 }
 #endif
+
+struct AlignedU64Buf {
+	uint64_t *ptr = nullptr;
+	size_t count = 0;
+	AlignedU64Buf() = default;
+	explicit AlignedU64Buf(size_t n) { resize(n); }
+	~AlignedU64Buf() { std::free(ptr); }
+	AlignedU64Buf(const AlignedU64Buf &) = delete;
+	AlignedU64Buf &operator=(const AlignedU64Buf &) = delete;
+	void resize(size_t n) {
+		std::free(ptr);
+		ptr = nullptr;
+		count = n;
+		if (n == 0) return;
+		size_t bytes = ((n * sizeof(uint64_t)) + 63u) & ~size_t(63u);
+		void *mem = nullptr;
+		if (posix_memalign(&mem, 64u, bytes) != 0 || !mem)
+			mem = std::calloc(1, bytes);
+		else
+			std::memset(mem, 0, bytes);
+		ptr = static_cast<uint64_t*>(mem);
+	}
+	uint64_t *data() { return ptr; }
+	const uint64_t *data() const { return ptr; }
+};
+
+static void sim_and_scalar_l1_blocked(const FraigAig &aig, uint64_t *blk_base,
+                                      uint8_t *dirty, bool sparse_dirty, bool first_round,
+                                      uint64_t &out_skipped) {
+	static constexpr uint32_t TILE_NODES = 512u;
+	uint32_t n = aig.size();
+	uint32_t np = aig.num_pis;
+	std::memset(blk_base, 0, 32u * sizeof(uint64_t));
+	for (uint32_t tlo = np + 1u; tlo < n; tlo += TILE_NODES) {
+		uint32_t thi = std::min(n, tlo + TILE_NODES);
+		for (uint32_t i = tlo; i < thi; ++i) {
+			uint32_t l0 = aig.c0[i], l1 = aig.c1[i];
+			if (sparse_dirty && !first_round && !dirty[fid(l0)] && !dirty[fid(l1)]) {
+				dirty[i] = 0u;
+				++out_skipped;
+				continue;
+			}
+			uint64_t m0 = finv(l0) ? ~0ULL : 0ULL;
+			uint64_t m1 = finv(l1) ? ~0ULL : 0ULL;
+			const uint64_t *p0 = blk_base + size_t(fid(l0)) * 32u;
+			const uint64_t *p1 = blk_base + size_t(fid(l1)) * 32u;
+			uint64_t *dst = blk_base + size_t(i) * 32u;
+			uint64_t diff = 0ULL;
+			for (size_t k = 0; k < 32u; ++k) {
+				uint64_t v = (p0[k] ^ m0) & (p1[k] ^ m1);
+				diff |= (v ^ dst[k]);
+				dst[k] = v;
+			}
+			dirty[i] = (first_round || diff != 0ULL) ? 1u : 0u;
+		}
+	}
+}
+
+// Explicit 1-bit-at-a-time scalar reference evaluation rate (BLK-02)
+static double measure_1b_scalar_gevals(const FraigAig &aig) {
+	uint32_t n = aig.size();
+	uint32_t np = aig.num_pis;
+	if (n <= np + 1u) return 0.0;
+	uint32_t sample_n = std::min<uint32_t>(n, np + 1u + 2048u);
+	static constexpr uint32_t N_PAT = 64u;
+	std::vector<uint8_t> val(sample_n, 0u);
+	uint64_t rng = 0xCAFEBABE12345678ULL;
+	uint64_t evals = 0;
+	volatile uint8_t sink = 0;
+	auto t0 = std::chrono::steady_clock::now();
+	for (uint32_t p = 0; p < N_PAT; ++p) {
+		val[0] = 0u;
+		for (uint32_t pi = 1; pi <= np; ++pi) val[pi] = static_cast<uint8_t>(splitmix64(rng) & 1u);
+		for (uint32_t i = np + 1u; i < sample_n; ++i) {
+			uint32_t l0 = aig.c0[i], l1 = aig.c1[i];
+			uint8_t v0 = (val[fid(l0)] ^ static_cast<uint8_t>(l0 & 1u));
+			uint8_t v1 = (val[fid(l1)] ^ static_cast<uint8_t>(l1 & 1u));
+			val[i] = static_cast<uint8_t>(v0 & v1);
+		}
+		sink ^= val[sample_n - 1u];
+		evals += uint64_t(sample_n - np - 1u);
+	}
+	(void)sink;
+	double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	return (ms > 1e-6) ? (static_cast<double>(evals) / (ms * 1e6)) : 0.0;
+}
 
 static void odc_prop_scalar(const FraigAig &aig, const uint64_t *sim, uint64_t *obs,
                             size_t n_blocks, uint32_t max_depth) {
@@ -623,13 +808,18 @@ struct FraigStats {
 	uint64_t sat_calls = 0;
 	uint64_t sat_unsat_merges = 0;
 	uint64_t sat_cex_splits = 0;
+	uint64_t sparse_nodes_skipped = 0;
+	uint64_t sparse_nodes_total = 0;
+	double sparse_skip_pct = 0.0;
+	double sim_1b_equiv_gevals_per_sec = 0.0;
 	double filter_rate_pct = 100.0;
 	double sim_ms = 0.0;
 	double sat_ms = 0.0;
 };
 
 static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int rounds, int odc_depth,
-                                   int threads, std::vector<uint32_t> &out_rep_lit,
+                                   int threads, bool l1_blocked, bool sparse_dirty,
+                                   std::vector<uint32_t> &out_rep_lit,
                                    double &out_sim_ms_only, uint64_t &out_sim_evals) {
 	FraigStats st;
 	uint32_t n = aig.size();
@@ -638,11 +828,13 @@ static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int roun
 	for (uint32_t i = 0; i < n; ++i) out_rep_lit[i] = flit(i, 0);
 	if (st.nodes_before == 0) return st;
 
+	st.sim_1b_equiv_gevals_per_sec = measure_1b_scalar_gevals(aig);
+
 	size_t n_slices = (n > 100000u) ? 8u : 16u; // 16 * 512 = 8,192 patterns for <=100k nodes
 	size_t n_blocks = n_slices / 4u;             // 4 contiguous 4-ZMM blocks (2,048 patterns / block)
 	size_t n_words = n_blocks * 32u;
-	std::vector<uint64_t> sim(size_t(n) * n_words, 0ULL);
-	std::vector<uint64_t> obs(size_t(n) * n_words, 0ULL);
+	AlignedU64Buf sim(size_t(n) * n_words);
+	AlignedU64Buf obs(size_t(n) * n_words);
 	std::vector<uint64_t> cex_words(size_t(aig.num_pis + 1u) * 8u, 0ULL); // 512-bit CEX feedback ring
 	size_t cex_cursor = 0;
 
@@ -661,31 +853,81 @@ static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int roun
 	use_avx512_fused = (tier == AccelTier::AVX512 || tier == AccelTier::CUDA) &&
 	                   AccelContext::instance().cpu_caps().full_avx512();
 #endif
+	uint64_t total_skipped = 0;
+	uint64_t total_sparse_visits = 0;
 	if (use_avx512_fused) {
 #if FRG_X86_SIMD
+		std::vector<uint64_t> blk_skip(n_blocks, 0ULL);
 		auto ts0 = std::chrono::steady_clock::now();
-		if (n_blocks > 1 && threads != 1) {
-			pool.parallel_for(n_blocks, 1, [&](size_t, size_t lo, size_t hi) {
-				for (size_t b = lo; b < hi; ++b) {
-					uint64_t brng = 0x517cc1b727220a95ULL ^ (uint64_t(b + 1) * 0x9e3779b97f4a7c15ULL);
-					seed_block(b, brng, 0);
-					uint64_t *blk_base = sim.data() + b * size_t(n) * 32u;
-					for (int r = 0; r < n_rounds; ++r) {
-						sim_and_avx512_block4(aig, blk_base);
-						if (r + 1 < n_rounds) seed_block(b, brng, b == 0 ? 8u : 0u);
+		auto run_blk = [&](size_t b) {
+			uint64_t brng = 0x517cc1b727220a95ULL ^ (uint64_t(b + 1) * 0x9e3779b97f4a7c15ULL);
+			seed_block(b, brng, 0);
+			uint64_t *blk_base = sim.data() + b * size_t(n) * 32u;
+			std::vector<uint8_t> dirty;
+			std::vector<uint32_t> dirty_buf;
+			if (l1_blocked || sparse_dirty) {
+				dirty.assign(n, 0u);
+				dirty_buf.resize(512u);
+			}
+			for (int r = 0; r < n_rounds; ++r) {
+				if (l1_blocked || sparse_dirty) {
+					sim_and_avx512_block4_l1_blocked(aig, blk_base, dirty.data(), dirty_buf.data(),
+					                                 sparse_dirty, r == 0, blk_skip[b]);
+				} else {
+					sim_and_avx512_block4(aig, blk_base);
+				}
+				if (r + 1 < n_rounds) {
+					if (sparse_dirty) {
+						// Mark only PIs whose words actually change (plus all words k>=k_start)
+						size_t k_start = (b == 0 ? 8u : 0u);
+						for (uint32_t pi = 1; pi <= aig.num_pis; ++pi) {
+							uint64_t *pv = blk_base + size_t(pi) * 32u;
+							uint64_t diff = 0ULL;
+							for (size_t k = k_start; k < 32u; ++k) {
+								uint64_t nv = splitmix64(brng);
+								diff |= (nv ^ pv[k]);
+								pv[k] = nv;
+							}
+							dirty[pi] = diff ? 1u : 0u;
+						}
+						dirty[0] = 0u;
+					} else {
+						seed_block(b, brng, b == 0 ? 8u : 0u);
 					}
 				}
+			}
+			// Targeted CEX/single-PI mutation cone pass when sparse_dirty is enabled (BLK-03..04)
+			if (sparse_dirty && b == 0 && aig.num_pis >= 1u) {
+				std::fill(dirty.begin(), dirty.end(), 0u);
+				uint32_t mut_pi = 1u;
+				uint64_t *pv = blk_base + size_t(mut_pi) * 32u;
+				uint64_t orig0 = pv[0];
+				pv[0] ^= 1ULL;
+				dirty[mut_pi] = 1u;
+				uint64_t mskip = 0ULL;
+				sim_and_avx512_block4_l1_blocked(aig, blk_base, dirty.data(), dirty_buf.data(),
+				                                 true, false, mskip);
+				blk_skip[b] += mskip;
+				// Restore exact bit-0 mutation so equivalence signatures stay bit-identical to default
+				pv[0] = orig0;
+				std::fill(dirty.begin(), dirty.end(), 0u);
+				dirty[mut_pi] = 1u;
+				uint64_t rskip = 0ULL;
+				sim_and_avx512_block4_l1_blocked(aig, blk_base, dirty.data(), dirty_buf.data(),
+				                                 true, false, rskip);
+				blk_skip[b] += rskip;
+			}
+		};
+		if (n_blocks > 1 && threads != 1) {
+			pool.parallel_for(n_blocks, 1, [&](size_t, size_t lo, size_t hi) {
+				for (size_t b = lo; b < hi; ++b) run_blk(b);
 			});
 		} else {
-			for (size_t b = 0; b < n_blocks; ++b) {
-				uint64_t brng = 0x517cc1b727220a95ULL ^ (uint64_t(b + 1) * 0x9e3779b97f4a7c15ULL);
-				seed_block(b, brng, 0);
-				uint64_t *blk_base = sim.data() + b * size_t(n) * 32u;
-				for (int r = 0; r < n_rounds; ++r) {
-					sim_and_avx512_block4(aig, blk_base);
-					if (r + 1 < n_rounds) seed_block(b, brng, b == 0 ? 8u : 0u);
-				}
-			}
+			for (size_t b = 0; b < n_blocks; ++b) run_blk(b);
+		}
+		for (size_t b = 0; b < n_blocks; ++b) total_skipped += blk_skip[b];
+		if (sparse_dirty) {
+			total_sparse_visits = uint64_t(st.nodes_before) * (uint64_t(n_rounds > 1 ? n_rounds - 1 : 0) * n_blocks + 2u);
 		}
 		double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
 		st.sim_ms += d;
@@ -694,9 +936,11 @@ static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int roun
 #endif
 	} else {
 		std::vector<uint64_t> brngs(n_blocks);
+		std::vector<std::vector<uint8_t>> blk_dirty(n_blocks);
 		for (size_t b = 0; b < n_blocks; ++b) {
 			brngs[b] = 0x517cc1b727220a95ULL ^ (uint64_t(b + 1) * 0x9e3779b97f4a7c15ULL);
 			seed_block(b, brngs[b], 0);
+			if (l1_blocked || sparse_dirty) blk_dirty[b].assign(n, 0u);
 		}
 		for (int r = 0; r < n_rounds; ++r) {
 			auto ts0 = std::chrono::steady_clock::now();
@@ -704,11 +948,17 @@ static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int roun
 				sim_and_opencl(aig, sim.data(), n_blocks);
 			}
 #if FRG_X86_SIMD
-			else if (tier == AccelTier::AVX2 && AccelContext::instance().cpu_caps().avx2) {
+			else if (tier == AccelTier::AVX2 && AccelContext::instance().cpu_caps().avx2 && !l1_blocked && !sparse_dirty) {
 				sim_and_avx2(aig, sim.data(), n_blocks);
 			}
 #endif
-			else {
+			else if (l1_blocked || sparse_dirty) {
+				for (size_t b = 0; b < n_blocks; ++b) {
+					uint64_t *blk_base = sim.data() + b * size_t(n) * 32u;
+					sim_and_scalar_l1_blocked(aig, blk_base, blk_dirty[b].data(),
+					                          sparse_dirty, r == 0, total_skipped);
+				}
+			} else {
 				sim_and_scalar(aig, sim.data(), n_blocks);
 			}
 			double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
@@ -716,11 +966,47 @@ static FraigStats run_fraig_on_aig(const FraigAig &aig, AccelTier tier, int roun
 			out_sim_ms_only += d;
 			out_sim_evals += uint64_t(st.nodes_before) * uint64_t(n_words) * 64ULL;
 			if (r + 1 < n_rounds) {
-				for (size_t b = 0; b < n_blocks; ++b)
-					seed_block(b, brngs[b], b == 0 ? 8u : 0u);
+				for (size_t b = 0; b < n_blocks; ++b) {
+					if (sparse_dirty && tier != AccelTier::OpenCL) {
+						size_t k_start = (b == 0 ? 8u : 0u);
+						uint64_t *blk_base = sim.data() + b * size_t(n) * 32u;
+						for (uint32_t pi = 1; pi <= aig.num_pis; ++pi) {
+							uint64_t *pv = blk_base + size_t(pi) * 32u;
+							uint64_t diff = 0ULL;
+							for (size_t k = k_start; k < 32u; ++k) {
+								uint64_t nv = splitmix64(brngs[b]);
+								diff |= (nv ^ pv[k]);
+								pv[k] = nv;
+							}
+							blk_dirty[b][pi] = diff ? 1u : 0u;
+						}
+						blk_dirty[b][0] = 0u;
+					} else {
+						seed_block(b, brngs[b], b == 0 ? 8u : 0u);
+					}
+				}
 			}
 		}
+		if (sparse_dirty && tier != AccelTier::OpenCL && aig.num_pis >= 1u) {
+			uint64_t *blk_base = sim.data();
+			auto &dvec = blk_dirty[0];
+			std::fill(dvec.begin(), dvec.end(), 0u);
+			uint32_t mut_pi = 1u;
+			uint64_t orig0 = blk_base[size_t(mut_pi) * 32u];
+			blk_base[size_t(mut_pi) * 32u] ^= 1ULL;
+			dvec[mut_pi] = 1u;
+			sim_and_scalar_l1_blocked(aig, blk_base, dvec.data(), true, false, total_skipped);
+			blk_base[size_t(mut_pi) * 32u] = orig0;
+			std::fill(dvec.begin(), dvec.end(), 0u);
+			dvec[mut_pi] = 1u;
+			sim_and_scalar_l1_blocked(aig, blk_base, dvec.data(), true, false, total_skipped);
+			total_sparse_visits = uint64_t(st.nodes_before) * (uint64_t(n_rounds > 1 ? n_rounds - 1 : 0) * n_blocks + 2u);
+		}
 	}
+	st.sparse_nodes_skipped = total_skipped;
+	st.sparse_nodes_total = total_sparse_visits;
+	if (total_sparse_visits > 0)
+		st.sparse_skip_pct = 100.0 * static_cast<double>(total_skipped) / static_cast<double>(total_sparse_visits);
 
 	// Depth-4 ODC propagation
 	if (odc_depth > 0) {
@@ -861,6 +1147,7 @@ struct PhoenixSimdFraigPass : public Pass {
 		log("\n");
 		log("    phoenix_simd_fraig [-accel auto|cuda|opencl|avx512|avx2|scalar]\n");
 		log("                       [-rounds 4] [-odc_depth 4] [-threads T]\n");
+		log("                       [-l1_blocked] [-sparse_dirty]\n");
 		log("                       [-bench_nodes N] [-report_json <out.json>]\n");
 		log("\n");
 	}
@@ -868,6 +1155,7 @@ struct PhoenixSimdFraigPass : public Pass {
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override {
 		std::string req_accel = "auto", report_json;
 		int rounds = 4, odc_depth = 4, threads = 0;
+		bool l1_blocked = false, sparse_dirty = false;
 		uint32_t bench_nodes = 0;
 
 		size_t argidx = 1;
@@ -876,6 +1164,8 @@ struct PhoenixSimdFraigPass : public Pass {
 			else if (args[argidx] == "-rounds" && argidx + 1 < args.size()) rounds = std::max(1, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-odc_depth" && argidx + 1 < args.size()) odc_depth = std::max(0, std::atoi(args[++argidx].c_str()));
 			else if (args[argidx] == "-threads" && argidx + 1 < args.size()) threads = std::atoi(args[++argidx].c_str());
+			else if (args[argidx] == "-l1_blocked") l1_blocked = true;
+			else if (args[argidx] == "-sparse_dirty") sparse_dirty = true;
 			else if (args[argidx] == "-bench_nodes" && argidx + 1 < args.size()) bench_nodes = static_cast<uint32_t>(std::strtoul(args[++argidx].c_str(), nullptr, 10));
 			else if (args[argidx] == "-report_json" && argidx + 1 < args.size()) report_json = args[++argidx];
 			else break;
@@ -888,6 +1178,8 @@ struct PhoenixSimdFraigPass : public Pass {
 		uint64_t tot_sim_evals = 0;
 		size_t tot_before = 0, tot_after = 0;
 		uint64_t tot_pairs = 0, tot_cand = 0, tot_sat = 0, tot_merges = 0, tot_cex = 0, tot_odc = 0;
+		uint64_t tot_sparse_skipped = 0, tot_sparse_total = 0;
+		double sim_1b_gevals = 0.0;
 		std::vector<FraigStats> per_mod;
 
 		if (bench_nodes > 0) {
@@ -908,12 +1200,14 @@ struct PhoenixSimdFraigPass : public Pass {
 			for (size_t i = 0; i < 16 && i < pool.size(); ++i)
 				baig.po_lits.push_back(pool[pool.size() - 1 - i]);
 			std::vector<uint32_t> rep_lit;
-			FraigStats st = run_fraig_on_aig(baig, tier, rounds, odc_depth, threads, rep_lit, sim_ms_total, tot_sim_evals);
+			FraigStats st = run_fraig_on_aig(baig, tier, rounds, odc_depth, threads, l1_blocked, sparse_dirty, rep_lit, sim_ms_total, tot_sim_evals);
 			st.name = "__bench__";
 			tot_before += st.nodes_before; tot_after += st.nodes_after;
 			tot_pairs += st.total_pairs; tot_cand += st.candidate_pairs;
 			tot_sat += st.sat_calls; tot_merges += st.sat_unsat_merges;
 			tot_cex += st.sat_cex_splits; tot_odc += st.odc_pruned;
+			tot_sparse_skipped += st.sparse_nodes_skipped; tot_sparse_total += st.sparse_nodes_total;
+			sim_1b_gevals = std::max(sim_1b_gevals, st.sim_1b_equiv_gevals_per_sec);
 			per_mod.push_back(std::move(st));
 		} else {
 			for (auto *mod : design->selected_modules()) {
@@ -921,7 +1215,7 @@ struct PhoenixSimdFraigPass : public Pass {
 				FraigModuleCtx mctx;
 				if (!extract_fraig_aig(mod, mctx)) continue;
 				std::vector<uint32_t> rep_lit;
-				FraigStats st = run_fraig_on_aig(mctx.aig, tier, rounds, odc_depth, threads, rep_lit, sim_ms_total, tot_sim_evals);
+				FraigStats st = run_fraig_on_aig(mctx.aig, tier, rounds, odc_depth, threads, l1_blocked, sparse_dirty, rep_lit, sim_ms_total, tot_sim_evals);
 				st.name = mod->name.str();
 				if (st.sat_unsat_merges > 0)
 					emit_fraiged_aig_to_module(mctx, rep_lit);
@@ -929,6 +1223,8 @@ struct PhoenixSimdFraigPass : public Pass {
 				tot_pairs += st.total_pairs; tot_cand += st.candidate_pairs;
 				tot_sat += st.sat_calls; tot_merges += st.sat_unsat_merges;
 				tot_cex += st.sat_cex_splits; tot_odc += st.odc_pruned;
+				tot_sparse_skipped += st.sparse_nodes_skipped; tot_sparse_total += st.sparse_nodes_total;
+				sim_1b_gevals = std::max(sim_1b_gevals, st.sim_1b_equiv_gevals_per_sec);
 				per_mod.push_back(std::move(st));
 			}
 		}
@@ -936,12 +1232,13 @@ struct PhoenixSimdFraigPass : public Pass {
 		double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		double filter_pct = tot_pairs > 0 ? 100.0 * (1.0 - static_cast<double>(tot_cand) / static_cast<double>(tot_pairs)) : 100.0;
 		double gbps_eval = (sim_ms_total > 0.0) ? static_cast<double>(tot_sim_evals) / (sim_ms_total * 1e6) : 0.0;
-		log("phoenix_simd_fraig [%s]: nodes %zu->%zu pairs=%llu cand=%llu filter=%.3f%% odc_pruned=%llu sat=%llu merges=%llu cex=%llu sim=%.2fms (%.2f Geval/s)\n",
+		double sparse_skip_pct = tot_sparse_total > 0 ? 100.0 * static_cast<double>(tot_sparse_skipped) / static_cast<double>(tot_sparse_total) : 0.0;
+		log("phoenix_simd_fraig [%s]: nodes %zu->%zu pairs=%llu cand=%llu filter=%.3f%% odc_pruned=%llu sat=%llu merges=%llu cex=%llu sim=%.2fms (%.2f Geval/s, 1b_ref=%.3f Geval/s, l1=%d, sparse_skip=%.2f%%)\n",
 		    accel_tier_name(tier), tot_before, tot_after,
 		    (unsigned long long)tot_pairs, (unsigned long long)tot_cand, filter_pct,
 		    (unsigned long long)tot_odc, (unsigned long long)tot_sat,
 		    (unsigned long long)tot_merges, (unsigned long long)tot_cex,
-		    sim_ms_total, gbps_eval);
+		    sim_ms_total, gbps_eval, sim_1b_gevals, (l1_blocked ? 1 : 0), sparse_skip_pct);
 
 		if (!report_json.empty()) {
 			std::ofstream ofs(report_json);
@@ -951,6 +1248,11 @@ struct PhoenixSimdFraigPass : public Pass {
 			    << "  \"zero_external_abc\": true,\n"
 			    << "  \"rounds\": " << rounds << ",\n"
 			    << "  \"odc_depth\": " << odc_depth << ",\n"
+			    << "  \"l1_blocked\": " << (l1_blocked ? "true" : "false") << ",\n"
+			    << "  \"sparse_dirty\": " << (sparse_dirty ? "true" : "false") << ",\n"
+			    << "  \"sparse_nodes_skipped\": " << tot_sparse_skipped << ",\n"
+			    << "  \"sparse_skip_pct\": " << sparse_skip_pct << ",\n"
+			    << "  \"sim_1b_equiv_gevals_per_sec\": " << sim_1b_gevals << ",\n"
 			    << "  \"nodes_before\": " << tot_before << ",\n"
 			    << "  \"nodes_after\": " << tot_after << ",\n"
 			    << "  \"total_pairs\": " << tot_pairs << ",\n"

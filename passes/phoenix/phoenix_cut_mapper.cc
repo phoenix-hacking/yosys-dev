@@ -2309,6 +2309,7 @@ struct PhoenixCutMapPass : public Pass {
 		bool use_supergates = false;
 		bool use_choices = false;
 		bool use_dual_output_arith = false;
+		bool v3_mch_acd = false;
 
 		size_t argidx;
 		for (argidx = 1; argidx < args.size(); ++argidx) {
@@ -2340,6 +2341,10 @@ struct PhoenixCutMapPass : public Pass {
 				use_dual_output_arith = true;
 				continue;
 			}
+			if (args[argidx] == "-v3_mch_acd") {
+				v3_mch_acd = true;
+				continue;
+			}
 			if (args[argidx] == "-accel" && argidx + 1 < args.size()) {
 				accel_str = args[++argidx];
 				continue;
@@ -2364,6 +2369,18 @@ struct PhoenixCutMapPass : public Pass {
 			log_cmd_error("phoenix_cut_map requires -liberty <lib>.\n");
 		if (target != "delay" && target != "area")
 			log_cmd_error("Unknown -target '%s' (expected 'delay' or 'area').\n", target.c_str());
+		if (v3_mch_acd) {
+			std::string cmd = "phoenix_mch_map -liberty " + liberty_path +
+			                  " -lut_k " + std::to_string(std::max(lut_k, 6)) +
+			                  " -target " + target +
+			                  " -recovery_iters " + std::to_string(recovery_iters) +
+			                  " -mch -acd -accel " + accel_str +
+			                  " -threads " + std::to_string(threads);
+			if (use_dual_output_arith) cmd += " -dual_output_arith";
+			if (!report_json.empty()) cmd += " -report_json " + report_json;
+			Pass::call(design, cmd);
+			return;
+		}
 		bool target_delay = (target == "delay");
 		AccelTier tier = AccelContext::instance().select_tier(accel_str);
 

@@ -179,8 +179,8 @@ class PhoenixYosysSynthesis(Step):
         + [
             Variable(
                 "PHOENIX_SYNTH_MODE",
-                Literal["stock_clean", "fork_clean", "fork_incremental"],
-                "Synthesis execution route: stock_clean, fork_clean (cache disabled), or fork_incremental.",
+                Literal["stock_clean", "fork_clean", "fork_incremental", "sota_v3_zero_abc"],
+                "Synthesis execution route: stock_clean, fork_clean, fork_incremental, or opt-in sota_v3_zero_abc.",
                 default="stock_clean",
             ),
             Variable(
@@ -266,6 +266,10 @@ class PhoenixYosysSynthesis(Step):
         if requested_mode in ("fork_clean", "fork_incremental") and not has_phoenix:
             effective_mode = "stock_clean"
             fallback_reason = "FALLBACK_PHOENIX_PASS_UNAVAILABLE_ON_SELECTED_BINARY"
+            warn(f"Phoenix.YosysSynthesis: {fallback_reason}; falling back to stock_clean recipe.")
+        elif requested_mode == "sota_v3_zero_abc" and not binary_supports_pass(yosys_bin, "phoenix_mch_map"):
+            effective_mode = "stock_clean"
+            fallback_reason = "FALLBACK_SOTA_V3_PASS_UNAVAILABLE_ON_SELECTED_BINARY"
             warn(f"Phoenix.YosysSynthesis: {fallback_reason}; falling back to stock_clean recipe.")
 
         cache_dir_str = self.config["PHOENIX_CACHE_DIR"]
@@ -397,6 +401,22 @@ class PhoenixYosysSynthesis(Step):
                 f"synth -top {design_name} -noabc",
                 f'dfflibmap -liberty "{primary_lib}" {du_args}',
                 f'abc -liberty "{primary_lib}" -D {clk_period_ps:.1f} {du_args}',
+            ])
+        elif effective_mode == "sota_v3_zero_abc":
+            du_args = " ".join(f"-dont_use {c}" for c in dont_use_sorted)
+            lrat_out = step_dir / "sota_v3.lrat"
+            lines.extend([
+                "opt -fast",
+                "memory",
+                "opt_clean",
+                "phoenix_eboost_datapath -gomil -ling",
+                "phoenix_csa_share",
+                f'dfflibmap -liberty "{primary_lib}" {du_args}',
+                f'phoenix_mch_map -liberty "{primary_lib}" -lut_k 6 -target delay -mch -acd -dual_output_arith',
+                f'phoenix_postmap_resyn -liberty "{primary_lib}" -craig -transduction -spfd_maxsat -iters 3 -lrat_out "{lrat_out}"',
+                f'phoenix_diff_phy_opt -liberty "{primary_lib}" -period_ps {clk_period_ps:.1f} -steiner -verify_adjoint',
+                "phoenix_seq_sodc_icg -icg -sodc -glitch_balance",
+                "phoenix_ot_mbff_cvar -mbff -cvar_ssta",
             ])
         else:
             du_args = " ".join(f"-dont_use {c}" for c in dont_use_sorted)
